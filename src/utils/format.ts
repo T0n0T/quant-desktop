@@ -108,7 +108,8 @@ export function formatMarketPhase(phase: string | null | undefined, market: stri
       case 'pre_no_data': return '盘前暂无报价';
       case 'post': return '盘后';
       case 'post_no_data': return '盘后暂无报价';
-      case 'overnight':
+      case 'overnight': return '夜盘';
+      case 'overnight_no_data': return '夜盘暂无报价';
       case 'closed': return '已收盘';
       default: return '正常交易';
     }
@@ -117,7 +118,7 @@ export function formatMarketPhase(phase: string | null | undefined, market: stri
 }
 
 export interface UsExtendedMove {
-  phase: 'pre' | 'post';
+  phase: 'pre' | 'post' | 'overnight';
   text: string;
 }
 
@@ -127,6 +128,7 @@ export function formatUsExtendedMove(
   market: string,
   preMarketChangePct: number | null | undefined,
   postMarketChangePct: number | null | undefined,
+  overnightChangePct?: number | null,
 ): UsExtendedMove | null {
   if (market !== 'US') return null;
 
@@ -153,6 +155,13 @@ export function formatUsExtendedMove(
       break;
     case 'post_no_data':
       return { phase: 'post', text: '盘后暂无报价' };
+    case 'overnight':
+      session = 'overnight';
+      changePct = overnightChangePct;
+      unavailableText = '夜盘暂无报价';
+      break;
+    case 'overnight_no_data':
+      return { phase: 'overnight', text: '夜盘暂无报价' };
     default:
       return null;
   }
@@ -161,7 +170,7 @@ export function formatUsExtendedMove(
     return unavailableText && session ? { phase: session, text: unavailableText } : null;
   }
   if (!session) return null;
-  const label = session === 'pre' ? '盘前' : '盘后';
+  const label = session === 'pre' ? '盘前' : session === 'post' ? '盘后' : '夜盘';
   return {
     phase: session,
     text: `${label} ${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%`,

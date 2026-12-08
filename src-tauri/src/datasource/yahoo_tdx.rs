@@ -10,8 +10,11 @@ use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Timelike, Utc
 use chrono_tz::Tz;
 use reqwest::Client;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::datasource::tdx_session::TdxSession;
 use crate::datasource::{DataSource, INDEX_CODES, INDEX_POOL_NAMES};
@@ -19,6 +22,24 @@ use crate::domain::{AppError, Depth, IndexQuote, KLineData, Level, MinuteData, Q
 
 const YAHOO_CHART_URL: &str = "https://query1.finance.yahoo.com/v8/finance/chart";
 const YAHOO_SEARCH_URL: &str = "https://query1.finance.yahoo.com/v1/finance/search";
+/// Yahoo 的 v7 quote：唯一带夜盘（Blue Ocean ATS）报价的接口。
+///
+/// v8 chart 的 `includePrePost` 只覆盖盘前/盘后，`currentTradingPeriod` 也没有
+/// overnight 段；23/5 交易上线后夜盘价只在 v7 quote 的 `overnightMarket*` 字段里。
+/// 代价是它需要 cookie + crumb（未带时 401），见 `yahoo_auth`。
+const YAHOO_QUOTE_URL: &str = "https://query1.finance.yahoo.com/v7/finance/quote";
+const YAHOO_COOKIE_URL: &str = "https://fc.yahoo.com/";
+const YAHOO_CRUMB_URL: &str = "https://query1.finance.yahoo.com/v1/test/getcrumb";
+/// 显式列出字段：v7 的默认字段集不含 overnight 系列，不传 `fields` 拿不到夜盘价。
+const YAHOO_QUOTE_FIELDS: &str = "regularMarketPrice,regularMarketChange,regularMarketChangePercent,\
+regularMarketPreviousClose,regularMarketOpen,regularMarketDayHigh,regularMarketDayLow,\
+regularMarketTime,regularMarketVolume,preMarketPrice,preMarketChange,preMarketChangePercent,\
+preMarketTime,preMarketVolume,postMarketPrice,postMarketChange,postMarketChangePercent,\
+postMarketTime,postMarketVolume,overnightMarketPrice,overnightMarketChange,\
+overnightMarketChangePercent,overnightMarketTime,overnightMarketVolume,marketState,longName,shortName";
+const YAHOO_QUOTE_BATCH_SIZE: usize = 50;
+/// cookie/crumb 的有效期没有公开契约；一小时主动换一次，401 时再强制换。
+const YAHOO_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_YAHOO_SEARCH_RESULTS: usize = 20;
 const YAHOO_US_EXCHANGES: &[&str] = &[
     "ASE", "BATS", "BTS", "NCM", "NGM", "NMS", "NAS", "NYQ", "NYS", "OTC", "PCX", "PNK",
@@ -26,7 +47,7 @@ const YAHOO_US_EXCHANGES: &[&str] = &[
 const TDX_QUOTE_BATCH_SIZE: usize = 60;
 const TDX_KLINE_PAGE_SIZE: u16 = 800;
 const MAX_TDX_KLINE_PAGES: usize = 20;
-const YAHOO_QUOTE_BATCH_SIZE: usize = 5;
+const YAHOO_CHART_BATCH_SIZE: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MarketProvider {
@@ -40,10 +61,18 @@ struct YahooChartData {
     minutes: Vec<MinuteData>,
 }
 
+#[derive(Clone)]
+struct YahooSession {
+    cookie: String,
+    crumb: String,
+    fetched_at: Instant,
+}
+
 /// A selectable source that routes CN/HK/US symbols to the appropriate backend.
 #[derive(Clone)]
 pub struct YahooTdxAdapter {
     yahoo: Arc<OnceLock<Client>>,
+    yahoo_session: Arc<AsyncMutex<Option<YahooSession>>>,
     tdx: Arc<TdxSession>,
 }
 
@@ -51,6 +80,7 @@ impl YahooTdxAdapter {
     pub fn new() -> Self {
         Self {
             yahoo: Arc::new(OnceLock::new()),
+            yahoo_session: Arc::new(AsyncMutex::new(None)),
             tdx: Arc::new(TdxSession::new()),
         }
     }
@@ -461,6 +491,8 @@ fn parse_yahoo_chart_at(
     let phase = match (session, has_extended_quote) {
         ("pre", false) => "pre_no_data",
         ("post", false) => "post_no_data",
+        // v8 chart 没有任何夜盘字段；夜盘时即使拿到 chart 也只能是「暂无报价」。
+        ("overnight", false) => "overnight_no_data",
         (phase, _) => phase,
     };
     let (change_field, change_pct_field, volume_field, time_field) = match phase {
@@ -572,10 +604,172 @@ fn parse_yahoo_chart_at(
             regular_change_pct,
             pre_market_change_pct,
             post_market_change_pct,
+            // v8 chart 没有夜盘字段；夜盘报价只走 v7（见 parse_yahoo_quote）。
+            overnight_change_pct: None,
         },
         bars,
         minutes,
     })
+}
+
+/// Yahoo v7 的 `marketState` → 项目内部的交易时段。
+///
+/// `PREPRE`/`POSTPOST` 是 Yahoo 在盘前/盘后边界上偶尔给出的变体，按对应时段处理。
+fn market_phase_from_state(state: &str) -> Option<&'static str> {
+    match state.trim().to_ascii_uppercase().as_str() {
+        "PRE" | "PREPRE" => Some("pre"),
+        "REGULAR" => Some("regular"),
+        "POST" | "POSTPOST" => Some("post"),
+        "OVERNIGHT" => Some("overnight"),
+        "CLOSED" => Some("closed"),
+        _ => None,
+    }
+}
+
+fn pct_from_reference(reference: f64, price: f64) -> Option<f64> {
+    (reference > 0.0).then(|| (price - reference) / reference * 100.0)
+}
+
+fn meta_u64(row: &Value, field: &str) -> Option<u64> {
+    row.get(field).and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_f64().map(|n| n.max(0.0) as u64))
+    })
+}
+
+/// 解析 v7 quote 的单条结果。
+///
+/// 夜盘（`marketState == "OVERNIGHT"`）的价格/涨跌只来自 `overnightMarket*`；
+/// 20:00–21:00 ET 的每日暂停里 Yahoo 已经报 OVERNIGHT，但夜盘字段是空的 ——
+/// 这时落到 `overnight_no_data`，前端显示「夜盘暂无报价」，不要把常规收盘价
+/// 冒充成夜盘价。
+fn parse_yahoo_quote(row: &Value, symbol: &str, market: &str) -> Quote {
+    let state = row.get("marketState").and_then(Value::as_str).unwrap_or("");
+    let session = market_phase_from_state(state).unwrap_or("regular");
+
+    let previous_close = meta_number(row, "regularMarketPreviousClose").unwrap_or(0.0);
+    let regular_price = positive_meta_number(row, "regularMarketPrice");
+    let session_price = match session {
+        "pre" => positive_meta_number(row, "preMarketPrice"),
+        "post" => positive_meta_number(row, "postMarketPrice"),
+        "overnight" => positive_meta_number(row, "overnightMarketPrice"),
+        _ => regular_price,
+    };
+    let has_data = session_price.is_some();
+    let phase = match (session, has_data) {
+        ("pre", false) => "pre_no_data",
+        ("post", false) => "post_no_data",
+        ("overnight", false) => "overnight_no_data",
+        (phase, _) => phase,
+    };
+
+    // 扩展时段没有报价时退回常规字段；phase 仍然是 *_no_data，前端据此提示。
+    let (change_field, pct_field, time_field, volume_field) = if has_data {
+        match session {
+            "pre" => (
+                "preMarketChange",
+                "preMarketChangePercent",
+                "preMarketTime",
+                "preMarketVolume",
+            ),
+            "post" => (
+                "postMarketChange",
+                "postMarketChangePercent",
+                "postMarketTime",
+                "postMarketVolume",
+            ),
+            "overnight" => (
+                "overnightMarketChange",
+                "overnightMarketChangePercent",
+                "overnightMarketTime",
+                "overnightMarketVolume",
+            ),
+            _ => (
+                "regularMarketChange",
+                "regularMarketChangePercent",
+                "regularMarketTime",
+                "regularMarketVolume",
+            ),
+        }
+    } else {
+        (
+            "regularMarketChange",
+            "regularMarketChangePercent",
+            "regularMarketTime",
+            "regularMarketVolume",
+        )
+    };
+
+    let price = session_price.or(regular_price).unwrap_or(0.0);
+    // 盘后/夜盘的涨跌以常规收盘价为基准；盘前与常规交易以昨收为基准。
+    let change_reference = if has_data {
+        match session {
+            "post" | "overnight" => regular_price.unwrap_or(previous_close),
+            _ => previous_close,
+        }
+    } else {
+        previous_close
+    };
+    let change = meta_number(row, change_field).unwrap_or(price - change_reference);
+    let change_pct = meta_number(row, pct_field)
+        .or_else(|| pct_from_reference(change_reference, price))
+        .unwrap_or(0.0);
+
+    let regular_change_pct = market.eq_ignore_ascii_case("US").then(|| {
+        meta_number(row, "regularMarketChangePercent")
+            .or_else(|| regular_price.and_then(|p| pct_from_reference(previous_close, p)))
+    }).flatten();
+    let pre_market_change_pct = meta_number(row, "preMarketChangePercent").or_else(|| {
+        positive_meta_number(row, "preMarketPrice")
+            .and_then(|p| pct_from_reference(previous_close, p))
+    });
+    let post_market_change_pct = meta_number(row, "postMarketChangePercent").or_else(|| {
+        positive_meta_number(row, "postMarketPrice").and_then(|p| {
+            regular_price.and_then(|regular| pct_from_reference(regular, p))
+        })
+    });
+    let overnight_change_pct = meta_number(row, "overnightMarketChangePercent").or_else(|| {
+        positive_meta_number(row, "overnightMarketPrice").and_then(|p| {
+            regular_price.and_then(|regular| pct_from_reference(regular, p))
+        })
+    });
+
+    let volume = meta_u64(row, volume_field)
+        .or_else(|| meta_u64(row, "regularMarketVolume"))
+        .unwrap_or(0);
+    let timestamp = row
+        .get(time_field)
+        .and_then(Value::as_i64)
+        .or_else(|| row.get("regularMarketTime").and_then(Value::as_i64))
+        .unwrap_or_else(|| Utc::now().timestamp());
+    let name = row
+        .get("longName")
+        .or_else(|| row.get("shortName"))
+        .and_then(Value::as_str)
+        .unwrap_or(symbol)
+        .to_string();
+
+    Quote {
+        code: symbol.to_string(),
+        market: market.to_ascii_uppercase(),
+        name,
+        price,
+        change: (change * 1_000_000.0).round() / 1_000_000.0,
+        change_pct: (change_pct * 1_000_000.0).round() / 1_000_000.0,
+        open: meta_number(row, "regularMarketOpen").unwrap_or(price),
+        high: meta_number(row, "regularMarketDayHigh").unwrap_or(price),
+        low: meta_number(row, "regularMarketDayLow").unwrap_or(price),
+        volume,
+        turnover: price * volume as f64,
+        turnover_rate: None,
+        timestamp,
+        market_phase: phase.to_string(),
+        regular_change_pct,
+        pre_market_change_pct,
+        post_market_change_pct,
+        overnight_change_pct,
+    }
 }
 
 fn index_name(code: &str) -> String {
@@ -625,6 +819,7 @@ fn tdx_quote_to_domain(q: &tdxrs::protocol::types::SecurityQuote) -> Quote {
         regular_change_pct: None,
         pre_market_change_pct: None,
         post_market_change_pct: None,
+        overnight_change_pct: None,
     }
 }
 
@@ -796,6 +991,216 @@ impl YahooTdxAdapter {
         let mut quote = parse_yahoo_chart(&response, &symbol, market, true)?.quote;
         quote.code = code.to_string();
         Ok(quote)
+    }
+
+    /// 取 Yahoo cookie + crumb。v7 quote 未带这两样时返回 401。
+    ///
+    /// cookie 从 `fc.yahoo.com` 的 `Set-Cookie` 里拿（该地址常返回 404，但
+    /// 响应头照样带 cookie，不能按状态码判失败）；crumb 用 cookie 换。
+    async fn yahoo_auth(&self, force: bool) -> Result<YahooSession, AppError> {
+        let mut guard = self.yahoo_session.lock().await;
+        if !force {
+            if let Some(session) = guard.as_ref() {
+                if session.fetched_at.elapsed() < YAHOO_SESSION_TTL {
+                    return Ok(session.clone());
+                }
+            }
+        }
+
+        let client = self.yahoo_client();
+        let cookie_response = client
+            .get(YAHOO_COOKIE_URL)
+            .send()
+            .await
+            .map_err(|e| AppError::network("yahoo", format!("获取 cookie 失败: {e}")))?;
+        let mut cookie = String::new();
+        for value in cookie_response.headers().get_all(reqwest::header::SET_COOKIE) {
+            let Ok(text) = value.to_str() else { continue };
+            let Some(pair) = text.split(';').next().map(str::trim) else {
+                continue;
+            };
+            if pair.is_empty() {
+                continue;
+            }
+            if !cookie.is_empty() {
+                cookie.push_str("; ");
+            }
+            cookie.push_str(pair);
+        }
+        if cookie.is_empty() {
+            return Err(AppError::network("yahoo", "未获取到 Yahoo cookie"));
+        }
+
+        let crumb_response = client
+            .get(YAHOO_CRUMB_URL)
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .map_err(|e| AppError::network("yahoo", format!("获取 crumb 失败: {e}")))?;
+        if !crumb_response.status().is_success() {
+            return Err(AppError::network(
+                "yahoo",
+                format!("获取 crumb 失败: HTTP {}", crumb_response.status()),
+            ));
+        }
+        let crumb = crumb_response
+            .text()
+            .await
+            .map_err(|e| AppError::network("yahoo", format!("读取 crumb 失败: {e}")))?
+            .trim()
+            .to_string();
+        if crumb.is_empty() {
+            return Err(AppError::network("yahoo", "Yahoo 返回了空 crumb"));
+        }
+
+        let session = YahooSession {
+            cookie,
+            crumb,
+            fetched_at: Instant::now(),
+        };
+        *guard = Some(session.clone());
+        Ok(session)
+    }
+
+    /// 批量请求 v7 quote，返回 `quoteResponse.result`。
+    async fn yahoo_quote_batch(&self, symbols: &[String]) -> Result<Vec<Value>, AppError> {
+        if symbols.is_empty() {
+            return Ok(vec![]);
+        }
+        let symbols_arg = symbols.join(",");
+        let mut last_error = None;
+        for attempt in 0..2 {
+            // 401/403 只可能是 cookie 或 crumb 过期；第二次强制换一套再试。
+            let session = self.yahoo_auth(attempt > 0).await?;
+            let response = self
+                .yahoo_client()
+                .get(YAHOO_QUOTE_URL)
+                .query(&[
+                    ("symbols", symbols_arg.as_str()),
+                    ("fields", YAHOO_QUOTE_FIELDS),
+                    ("overnightPrice", "true"),
+                    ("crumb", session.crumb.as_str()),
+                ])
+                .header(reqwest::header::COOKIE, &session.cookie)
+                .send()
+                .await
+                .map_err(|e| AppError::network("yahoo", format!("v7 quote 请求失败: {e}")))?;
+
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                last_error = Some(AppError::network(
+                    "yahoo",
+                    format!("v7 quote 鉴权失败: HTTP {status}"),
+                ));
+                continue;
+            }
+            if !status.is_success() {
+                return Err(AppError::network("yahoo", format!("v7 quote HTTP {status}")));
+            }
+            let json: Value = response
+                .json()
+                .await
+                .map_err(|e| AppError::parse("yahoo", format!("v7 quote JSON 解析失败: {e}")))?;
+            if let Some(error) = json.pointer("/quoteResponse/error").filter(|v| !v.is_null()) {
+                return Err(AppError::network("yahoo", format!("v7 quote 错误: {error}")));
+            }
+            return Ok(json
+                .pointer("/quoteResponse/result")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default());
+        }
+        Err(last_error.unwrap_or_else(|| AppError::network("yahoo", "v7 quote 鉴权失败")))
+    }
+
+    /// US 实时报价：v7 quote（含夜盘）优先，失败的 symbol 回退到 v8 chart。
+    async fn fetch_yahoo_us_quotes(&self, codes: &[String]) -> Result<Vec<Quote>, AppError> {
+        let mut by_symbol = HashMap::new();
+        let mut symbols = Vec::new();
+        for code in codes {
+            let Some(symbol) = yahoo_symbol(code, "US") else {
+                continue;
+            };
+            by_symbol.insert(symbol.clone(), code.clone());
+            symbols.push(symbol);
+        }
+        if symbols.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut quotes = Vec::with_capacity(symbols.len());
+        let mut found = std::collections::HashSet::new();
+        for batch in symbols.chunks(YAHOO_QUOTE_BATCH_SIZE) {
+            let rows = self.yahoo_quote_batch(batch).await?;
+            for row in rows {
+                let Some(symbol) = row.get("symbol").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(code) = by_symbol.get(symbol) else {
+                    continue;
+                };
+                let mut quote = parse_yahoo_quote(&row, symbol, "US");
+                quote.code = code.clone();
+                found.insert(symbol.to_string());
+                quotes.push(quote);
+            }
+        }
+
+        // v7 偶尔漏掉个别 symbol；用 chart 补齐，别让整批因为一只股票失败。
+        let missing: Vec<String> = symbols
+            .into_iter()
+            .filter(|symbol| !found.contains(symbol))
+            .collect();
+        if !missing.is_empty() {
+            log::warn!(
+                "Yahoo v7 quote missing {} symbol(s), falling back to chart",
+                missing.len()
+            );
+            for symbol in missing {
+                let Some(code) = by_symbol.get(&symbol) else {
+                    continue;
+                };
+                match self.fetch_yahoo_realtime(code, "US").await {
+                    Ok(quote) => quotes.push(quote),
+                    Err(e) => log::warn!("Yahoo chart fallback {} failed: {}", symbol, e),
+                }
+            }
+        }
+        Ok(quotes)
+    }
+
+    async fn fetch_yahoo_chart_quotes(
+        &self,
+        codes: &[String],
+        market: &str,
+    ) -> Result<Vec<Quote>, AppError> {
+        let mut quotes = Vec::with_capacity(codes.len());
+        for batch in codes.chunks(YAHOO_CHART_BATCH_SIZE) {
+            let mut requests = tokio::task::JoinSet::new();
+            for code in batch {
+                let adapter = self.clone();
+                let code = code.clone();
+                let market = market.to_string();
+                requests.spawn(async move {
+                    let result = adapter.fetch_yahoo_realtime(&code, &market).await;
+                    (code, market, result)
+                });
+            }
+            while let Some(result) = requests.join_next().await {
+                match result {
+                    Ok((_code, _market, Ok(quote))) => quotes.push(quote),
+                    Ok((code, market, Err(error))) => {
+                        log::warn!("Yahoo quote {}:{} failed: {}", market, code, error)
+                    }
+                    Err(error) => {
+                        log::warn!("Yahoo quote task failed: {}", error)
+                    }
+                }
+            }
+        }
+        Ok(quotes)
     }
 
     async fn fetch_tdx_realtime(&self, codes: &[String]) -> Result<Vec<Quote>, AppError> {
@@ -1102,31 +1507,21 @@ impl DataSource for YahooTdxAdapter {
         match market_provider(market) {
             Some(MarketProvider::Tdx) => self.fetch_tdx_realtime(codes).await,
             Some(MarketProvider::Yahoo) => {
-                let mut quotes = Vec::with_capacity(codes.len());
-                for batch in codes.chunks(YAHOO_QUOTE_BATCH_SIZE) {
-                    let mut requests = tokio::task::JoinSet::new();
-                    for code in batch {
-                        let adapter = self.clone();
-                        let code = code.clone();
-                        let market = market.to_string();
-                        requests.spawn(async move {
-                            let result = adapter.fetch_yahoo_realtime(&code, &market).await;
-                            (code, market, result)
-                        });
-                    }
-                    while let Some(result) = requests.join_next().await {
-                        match result {
-                            Ok((_code, _market, Ok(quote))) => quotes.push(quote),
-                            Ok((code, market, Err(error))) => {
-                                log::warn!("Yahoo quote {}:{} failed: {}", market, code, error)
-                            }
-                            Err(error) => {
-                                log::warn!("Yahoo quote task failed: {}", error)
-                            }
-                        }
+                // 只有美股有夜盘；v7 失败（cookie/crumb 拿不到、接口变更）时
+                // 退回原来的 v8 chart，至少保住常规/盘前/盘后报价。
+                if market.eq_ignore_ascii_case("US") {
+                    match self.fetch_yahoo_us_quotes(codes).await {
+                        Ok(quotes) if !quotes.is_empty() => return Ok(quotes),
+                        Ok(_) => log::warn!(
+                            "Yahoo v7 quote returned no US quotes, falling back to chart"
+                        ),
+                        Err(e) => log::warn!(
+                            "Yahoo v7 quote failed ({}), falling back to chart",
+                            e
+                        ),
                     }
                 }
-                Ok(quotes)
+                self.fetch_yahoo_chart_quotes(codes, market).await
             }
             None => Err(AppError::Unsupported(format!("不支持的市场: {market}"))),
         }
@@ -1220,9 +1615,10 @@ impl DataSource for YahooTdxAdapter {
 #[cfg(test)]
 mod tests {
     use super::{
-        bar_is_at_or_before, current_period_market_time, market_provider, normalize_tdx_end_date,
-        parse_yahoo_chart, parse_yahoo_chart_at, tdx_symbol, yahoo_market_phase_at,
-        yahoo_quote_market, yahoo_search_query, yahoo_symbol, MarketProvider, YahooTdxAdapter,
+        bar_is_at_or_before, current_period_market_time, market_phase_from_state,
+        market_provider, normalize_tdx_end_date, parse_yahoo_chart, parse_yahoo_chart_at,
+        parse_yahoo_quote, tdx_symbol, yahoo_market_phase_at, yahoo_quote_market,
+        yahoo_search_query, yahoo_symbol, MarketProvider, YahooTdxAdapter,
     };
     use serde_json::json;
     use tdxrs::protocol::constants::{MARKET_SH, MARKET_SZ};
@@ -1448,5 +1844,174 @@ mod tests {
         assert!((parsed.quote.regular_change_pct.unwrap() - 0.711111).abs() < 0.00001);
         assert!((parsed.quote.pre_market_change_pct.unwrap() - 6.4).abs() < 0.00001);
         assert!((parsed.quote.post_market_change_pct.unwrap() - post_change_pct).abs() < 0.00001);
+    }
+
+    #[tokio::test]
+    #[ignore = "live Yahoo network check"]
+    async fn live_v7_quote_smoke() {
+        use crate::datasource::DataSource;
+        let adapter = YahooTdxAdapter::new();
+        let quotes = adapter
+            .fetch_realtime(&["AAPL".to_string(), "MSFT".to_string()], "US")
+            .await
+            .expect("v7 quote fetch");
+        println!("{quotes:#?}");
+        assert!(!quotes.is_empty());
+        assert!(quotes.iter().all(|q| q.market == "US"));
+        assert!(quotes.iter().any(|q| q.market_phase == "overnight"
+            || q.market_phase == "overnight_no_data"
+            || q.market_phase == "post"
+            || q.market_phase == "post_no_data"
+            || q.market_phase == "closed"));
+    }
+
+    #[test]
+    fn chart_fallback_marks_overnight_as_no_data() {
+        // v8 chart 没有夜盘字段；即便时钟判断为 overnight，也只能标成
+        // overnight_no_data，不能把常规收盘价当成夜盘价。
+        let response = json!({
+            "chart": { "result": [{
+                "meta": {
+                    "symbol": "AAPL",
+                    "exchangeTimezoneName": "America/New_York",
+                    "chartPreviousClose": 345.87,
+                    "regularMarketPrice": 349.46,
+                    "regularMarketTime": 1_796_677_201_i64,
+                    "regularMarketVolume": 1_000_u64,
+                    "currentTradingPeriod": {
+                        "pre": { "start": 1, "end": 2 },
+                        "regular": { "start": 2, "end": 3 },
+                        "post": { "start": 3, "end": 4 }
+                    }
+                },
+                "timestamp": [1_796_677_201_i64],
+                "indicators": { "quote": [{
+                    "open": [348.82],
+                    "high": [352.16],
+                    "low": [345.33],
+                    "close": [349.46],
+                    "volume": [1_000]
+                }] }
+            }], "error": null }
+        });
+        // 2026-12-08 03:20 UTC = 2026-12-07 22:20 ET，夜盘时段。
+        let parsed = parse_yahoo_chart_at(&response, "AAPL", "US", true, 1_796_700_000).unwrap();
+        assert_eq!(parsed.quote.market_phase, "overnight_no_data");
+        assert_eq!(parsed.quote.price, 349.46);
+        assert_eq!(parsed.quote.overnight_change_pct, None);
+    }
+
+    #[test]
+    fn maps_yahoo_market_state_variants() {
+        assert_eq!(market_phase_from_state("PRE"), Some("pre"));
+        assert_eq!(market_phase_from_state("PREPRE"), Some("pre"));
+        assert_eq!(market_phase_from_state("REGULAR"), Some("regular"));
+        assert_eq!(market_phase_from_state("POST"), Some("post"));
+        assert_eq!(market_phase_from_state("POSTPOST"), Some("post"));
+        assert_eq!(market_phase_from_state("OVERNIGHT"), Some("overnight"));
+        assert_eq!(market_phase_from_state("CLOSED"), Some("closed"));
+        assert_eq!(market_phase_from_state("BOGUS"), None);
+    }
+
+    #[test]
+    fn parses_us_overnight_quote_from_v7() {
+        let row = json!({
+            "symbol": "AAPL",
+            "marketState": "OVERNIGHT",
+            "longName": "Apple Inc.",
+            "regularMarketPrice": 349.46,
+            "regularMarketPreviousClose": 345.87,
+            "regularMarketChange": 3.59,
+            "regularMarketChangePercent": 1.03796,
+            "regularMarketTime": 1_796_677_201_i64,
+            "regularMarketOpen": 348.82,
+            "regularMarketDayHigh": 352.16,
+            "regularMarketDayLow": 345.33,
+            "regularMarketVolume": 29_904_146_u64,
+            "preMarketChangePercent": 0.89,
+            "postMarketChangePercent": -0.18,
+            "overnightMarketPrice": 350.12,
+            "overnightMarketChange": 0.66,
+            "overnightMarketChangePercent": 0.19,
+            "overnightMarketTime": 1_796_691_000_i64,
+            "overnightMarketVolume": 1_234_u64,
+        });
+        let quote = parse_yahoo_quote(&row, "AAPL", "US");
+        assert_eq!(quote.market_phase, "overnight");
+        assert_eq!(quote.price, 350.12);
+        assert_eq!(quote.change, 0.66);
+        assert!((quote.change_pct - 0.19).abs() < 0.00001);
+        assert!((quote.regular_change_pct.unwrap() - 1.03796).abs() < 0.00001);
+        assert!((quote.overnight_change_pct.unwrap() - 0.19).abs() < 0.00001);
+        assert_eq!(quote.volume, 1_234);
+        assert_eq!(quote.timestamp, 1_796_691_000);
+        assert_eq!(quote.name, "Apple Inc.");
+    }
+
+    #[test]
+    fn overnight_without_prints_is_no_data_not_regular_price() {
+        // 20:00–21:00 ET 的暂停期：Yahoo 已报 OVERNIGHT，但夜盘字段为空。
+        // 此时价格回退常规收盘，phase 必须是 overnight_no_data，前端据此提示
+        // 「夜盘暂无报价」，不能把常规收盘价当成夜盘价展示。
+        let row = json!({
+            "symbol": "AAPL",
+            "marketState": "OVERNIGHT",
+            "regularMarketPrice": 349.46,
+            "regularMarketPreviousClose": 345.87,
+            "regularMarketChange": 3.59,
+            "regularMarketChangePercent": 1.03796,
+            "regularMarketTime": 1_796_677_201_i64,
+            "regularMarketVolume": 29_904_146_u64,
+        });
+        let quote = parse_yahoo_quote(&row, "AAPL", "US");
+        assert_eq!(quote.market_phase, "overnight_no_data");
+        assert_eq!(quote.price, 349.46);
+        assert!((quote.change_pct - 1.03796).abs() < 0.00001);
+        assert_eq!(quote.overnight_change_pct, None);
+    }
+
+    #[test]
+    fn parses_v7_pre_and_post_quotes() {
+        let pre = json!({
+            "symbol": "AAPL",
+            "marketState": "PRE",
+            "regularMarketPrice": 349.46,
+            "regularMarketPreviousClose": 345.87,
+            "regularMarketChangePercent": 1.03796,
+            "regularMarketTime": 1_796_677_201_i64,
+            "preMarketPrice": 348.96,
+            "preMarketChange": 3.09,
+            "preMarketChangePercent": 0.8934,
+            "preMarketTime": 1_796_653_799_i64,
+            "preMarketVolume": 100_u64,
+        });
+        let quote = parse_yahoo_quote(&pre, "AAPL", "US");
+        assert_eq!(quote.market_phase, "pre");
+        assert_eq!(quote.price, 348.96);
+        assert_eq!(quote.change, 3.09);
+        assert!((quote.change_pct - 0.8934).abs() < 0.00001);
+        assert_eq!(quote.volume, 100);
+        assert_eq!(quote.timestamp, 1_796_653_799);
+
+        let post = json!({
+            "symbol": "AAPL",
+            "marketState": "POST",
+            "regularMarketPrice": 349.46,
+            "regularMarketPreviousClose": 345.87,
+            "regularMarketChangePercent": 1.03796,
+            "regularMarketTime": 1_796_677_201_i64,
+            "postMarketPrice": 348.80,
+            "postMarketChange": -0.66,
+            "postMarketChangePercent": -0.1888,
+            "postMarketTime": 1_796_691_523_i64,
+            "postMarketVolume": 200_u64,
+        });
+        let quote = parse_yahoo_quote(&post, "AAPL", "US");
+        assert_eq!(quote.market_phase, "post");
+        assert_eq!(quote.price, 348.80);
+        assert_eq!(quote.change, -0.66);
+        assert!((quote.change_pct - -0.1888).abs() < 0.00001);
+        assert_eq!(quote.volume, 200);
+        assert_eq!(quote.timestamp, 1_796_691_523);
     }
 }

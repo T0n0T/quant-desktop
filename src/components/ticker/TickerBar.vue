@@ -202,6 +202,7 @@ const tickerItems = computed(() =>
         q.market,
         q.pre_market_change_pct,
         q.post_market_change_pct,
+        q.overnight_change_pct,
       ) : null,
       // 分时线用它判断报价是不是当天的（Unix 秒，后端按抓取时刻写入）
       quoteTime: q?.timestamp,
@@ -444,7 +445,7 @@ async function handleClick(event: MouseEvent | KeyboardEvent) {
                   :class="item.changePct >= 0 ? 'up' : 'down'"
                 >{{ item.changePct >= 0 ? '+' : '' }}{{ item.changePct.toFixed(2) }}%</span>
                 <span v-else class="ticker-change ticker-na">--</span>
-                <!-- 美股盘前/盘后副标：6px 常驻在涨跌下方，不再单独占一行。
+                <!-- 美股盘前/盘后/夜盘副标：6px 常驻在涨跌下方，不再单独占一行。
                      只有有内容时才渲染，CN/HK 完全不受影响。 -->
                 <span
                   v-if="item.move"
@@ -623,7 +624,8 @@ async function handleClick(event: MouseEvent | KeyboardEvent) {
   white-space: nowrap;
 }
 .ticker-extended-move.phase-pre,
-.ticker-extended-move.phase-post { color: var(--color-info, #4da3ff); }
+.ticker-extended-move.phase-post,
+.ticker-extended-move.phase-overnight { color: var(--color-info, #4da3ff); }
 /* 只有带扩展时段副标的美国股票缩小常规价格/涨跌，其他市场保持原字号。 */
 .ticker-row.is-us.has-move .ticker-price { font-size: 10px; }
 .ticker-row.is-us.has-move .ticker-change { font-size: 10px; }

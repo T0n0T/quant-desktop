@@ -182,6 +182,7 @@ impl TencentAdapter {
             regular_change_pct: None,
             pre_market_change_pct: None,
             post_market_change_pct: None,
+            overnight_change_pct: None,
         })
     }
 

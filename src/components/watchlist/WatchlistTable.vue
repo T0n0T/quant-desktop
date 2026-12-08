@@ -99,6 +99,7 @@ function quoteChangeCell(row: WatchItem, text: string, changePct?: number) {
     quote.market,
     quote.pre_market_change_pct,
     quote.post_market_change_pct,
+    quote.overnight_change_pct,
   );
   return h('span', { class: 'quote-change-cell' }, [
     quote ? coloredPct(row, text, changePct) : h('span', '--'),
@@ -611,7 +612,8 @@ defineExpose({ clearSelection: () => { selectedRow.value = null; } });
   line-height: 10px;
 }
 :deep(.quote-session-label.phase-pre),
-:deep(.quote-session-label.phase-post) { color: var(--color-info, #4da3ff); }
+:deep(.quote-session-label.phase-post),
+:deep(.quote-session-label.phase-overnight) { color: var(--color-info, #4da3ff); }
 :deep(.quote-session-label.is-empty) { visibility: hidden; }
 /* 列渲染内容由 NDataTable 挂载，scoped 样式需用 :deep() 才能生效 */
 :deep(.code-text) {

@@ -13,10 +13,12 @@ export interface Quote {
   turnover: number;
   turnover_rate: number | null;
   timestamp: number;
-  market_phase: 'pre' | 'pre_no_data' | 'regular' | 'post' | 'post_no_data' | 'overnight' | 'closed';
+  market_phase: 'pre' | 'pre_no_data' | 'regular' | 'post' | 'post_no_data' | 'overnight' | 'overnight_no_data' | 'closed';
   regular_change_pct?: number | null;
   pre_market_change_pct?: number | null;
   post_market_change_pct?: number | null;
+  /** 夜盘涨跌幅（23/5 的 Overnight Trading Session），独立于常规收盘。 */
+  overnight_change_pct?: number | null;
 }
 
 export interface IndexQuote {

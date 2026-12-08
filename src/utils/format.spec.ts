@@ -88,11 +88,12 @@ describe('market phase labels', () => {
     expect(formatMarketPhase('regular', 'US')).toBe('正常交易');
     expect(formatMarketPhase('post', 'US')).toBe('盘后');
     expect(formatMarketPhase('post_no_data', 'US')).toBe('盘后暂无报价');
-    expect(formatMarketPhase('overnight', 'US')).toBe('已收盘');
+    expect(formatMarketPhase('overnight', 'US')).toBe('夜盘');
+    expect(formatMarketPhase('overnight_no_data', 'US')).toBe('夜盘暂无报价');
     expect(formatMarketPhase('closed', 'US')).toBe('已收盘');
   });
 
-  it('formats only US pre-market and after-hours changes', () => {
+  it('formats only US pre-market, after-hours and overnight changes', () => {
     expect(formatUsExtendedMove('pre', 'US', 1.25, null)).toEqual({
       phase: 'pre', text: '盘前 +1.25%',
     });
@@ -102,7 +103,16 @@ describe('market phase labels', () => {
     expect(formatUsExtendedMove('post_no_data', 'US', null, null)).toEqual({
       phase: 'post', text: '盘后暂无报价',
     });
-    expect(formatUsExtendedMove('overnight', 'US', 1.25, null)).toBeNull();
+    expect(formatUsExtendedMove('overnight', 'US', null, null, 0.5)).toEqual({
+      phase: 'overnight', text: '夜盘 +0.50%',
+    });
+    expect(formatUsExtendedMove('overnight_no_data', 'US', null, null, null)).toEqual({
+      phase: 'overnight', text: '夜盘暂无报价',
+    });
+    // 20:00–21:00 暂停期只有 phase、没有报价时，同样要给出明确提示。
+    expect(formatUsExtendedMove('overnight', 'US', null, null, null)).toEqual({
+      phase: 'overnight', text: '夜盘暂无报价',
+    });
     expect(formatUsExtendedMove('pre', 'HK', 1.25, null)).toBeNull();
     expect(formatUsExtendedMove('closed', 'US', null, null)).toBeNull();
   });

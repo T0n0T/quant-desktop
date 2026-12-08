@@ -19,10 +19,11 @@ pub struct Quote {
     pub turnover: f64,
     pub turnover_rate: Option<f64>,
     pub timestamp: i64,
-    /// Yahoo quote session: pre, regular, post, overnight, or closed. Other sources use regular.
+    /// Yahoo quote session: pre, pre_no_data, regular, post, post_no_data,
+    /// overnight, overnight_no_data, or closed. Other sources use regular.
     #[serde(default)]
     pub market_phase: String,
-    /// Regular-session percentage, kept separate from the active pre/post quote.
+    /// Regular-session percentage, kept separate from the active extended quote.
     #[serde(default)]
     pub regular_change_pct: Option<f64>,
     /// US extended-session moves are shown separately from the regular-session change.
@@ -30,6 +31,9 @@ pub struct Quote {
     pub pre_market_change_pct: Option<f64>,
     #[serde(default)]
     pub post_market_change_pct: Option<f64>,
+    /// 夜盘（23/5 新增的 Overnight Trading Session）涨跌幅，独立于常规收盘。
+    #[serde(default)]
+    pub overnight_change_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
