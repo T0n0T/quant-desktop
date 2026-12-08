@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, computed, onErrorCaptured } from 'vue';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { NConfigProvider, darkTheme, lightTheme, NMessageProvider, type GlobalThemeOverrides } from 'naive-ui';
 import { useSettingsStore } from '@/stores/settings';
 import { useWatchlistStore } from '@/stores/watchlist';
@@ -23,6 +24,7 @@ const { performStartupCheck } = useUpdateCheck();
 const initError = ref<string | null>(null);
 const initReady = ref(false);
 const appError = ref<string | null>(null);
+let unlistenSettings: UnlistenFn | undefined;
 
 // 全局错误边界 — 捕获子组件中的未处理错误，防止静默崩溃
 onErrorCaptured((err, instance, info) => {
@@ -112,6 +114,15 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
 
 onMounted(async () => {
   try {
+    // 托盘菜单、行情条右键菜单等原生入口会直接改库并广播 settings-changed；
+    // 主窗口必须跟着更新，否则设置页的开关会停在旧状态（例如右键隐藏行情条
+    // 后「显示行情条」仍显示为开）。applyRemoteSetting 只更新本地状态、不回
+    // 广播，因此本窗口自己发出的 setSetting 事件也不会成环。
+    unlistenSettings = await listen<{ key: string; value: string }>(
+      'settings-changed',
+      (event) => settings.applyRemoteSetting(event.payload.key, event.payload.value),
+    );
+
     await settings.fetchSettings();
     // 涨跌配色必须在首屏渲染前落到 <html> 上，否则会先按默认的红涨绿跌画一帧，
     // 选绿涨红跌的用户能看到明显闪变。
@@ -132,6 +143,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   quote.stopListening();
+  if (unlistenSettings) unlistenSettings();
 });
 
 function handleRetry() {

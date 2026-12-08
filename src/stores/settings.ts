@@ -188,7 +188,8 @@ export const useSettingsStore = defineStore('settings', () => {
       await invoke('set_setting', { key, value });
       settings.value[key] = value;
       // 行情条是独立窗口，读不到本窗口的 store，只能靠事件同步。
-      // 主窗口自己也会收到这个事件，但它不注册监听（见 TickerBar），所以不会成环。
+      // 主窗口也监听这条事件（见 App.vue），收到后只更新本地状态、不回广播，
+      // 所以本窗口自己发出的事件不会成环。
       emit('settings-changed', { key, value }).catch((e) => {
         console.error('[settings] Failed to emit settings-changed:', e);
       });
@@ -227,8 +228,8 @@ export const useSettingsStore = defineStore('settings', () => {
     try {
       await invoke('set_ticker_visible', { visible });
       settings.value['ticker_visible'] = visible ? '1' : '0';
-      emit('settings-changed', { key: 'ticker_visible', value: settings.value['ticker_visible'] })
-        .catch((e) => console.error('[settings] Failed to emit settings-changed:', e));
+      // 不在这里广播：Rust 的 set_ticker_visible 落库后会统一发
+      // settings-changed（托盘、右键菜单也走同一条路径），避免两个来源各发一次。
     } catch (e) {
       console.error('[settings] setTickerVisible failed:', e);
       error.value = `切换行情条显示失败: ${e}`;

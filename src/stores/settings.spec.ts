@@ -356,6 +356,14 @@ describe('写入与跨窗口同步', () => {
     expect(emitMock).not.toHaveBeenCalled();
   });
 
+  it('applyRemoteSetting 能把原生入口的 ticker_visible 变更同步到开关', async () => {
+    const store = await load({ ticker_visible: '1' });
+    expect(store.tickerVisible).toBe(true);
+
+    store.applyRemoteSetting('ticker_visible', '0');
+    expect(store.tickerVisible).toBe(false);
+  });
+
   it('applyRemoteSetting 更新均线配置而不回写、不回广播', async () => {
     const store = await load({});
     invokeMock.mockClear();
@@ -370,15 +378,16 @@ describe('写入与跨窗口同步', () => {
 
   it('setTickerVisible 走 set_ticker_visible 命令（托盘菜单的同一份实现）', async () => {
     const store = await load({ ticker_visible: '1' });
+    invokeMock.mockClear();
+    emitMock.mockClear();
     invokeMock.mockResolvedValueOnce(undefined);
 
     await store.setTickerVisible(false);
     expect(invokeMock).toHaveBeenCalledWith('set_ticker_visible', { visible: false });
     expect(store.tickerVisible).toBe(false);
-    expect(emitMock).toHaveBeenCalledWith('settings-changed', {
-      key: 'ticker_visible',
-      value: '0',
-    });
+    // 广播由 Rust 的 set_ticker_visible 统一发出（托盘/右键菜单也走它），
+    // 前端不再重复发一条。
+    expect(emitMock).not.toHaveBeenCalled();
   });
 
   it('setTickerClickWakes 写 "0"/"1" 并广播到行情条', async () => {

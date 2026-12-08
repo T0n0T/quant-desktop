@@ -112,6 +112,7 @@ CSP 必须放行 `connect-src 'self' ipc: http://ipc.localhost`（Windows 走 `h
 - `sina.rs`（备用）：GBK、`var hq_str_`。指数必须用**股票格式**接口（不带 `s_` 前缀）——紧凑格式对 `s_sz399006` 的量额是错的；上证指数成交额在所有格式下都只有 1/100，需 `saturating_mul(100)`；指数数据已是股/元，不再乘。搜索只认精确代码；深度借腾讯；分时/K 线走 `money.finance.sina.com.cn`。
 - `tencent.rs`（默认）：GBK、`v_sh600519=` + `~` 分隔；分时 `ifzq.gtimg.cn`、K 线 `web.ifzq.gtimg.cn`、深度取内嵌字段（位置 9–28）。
 - `yahoo_tdx.rs`（通达信 + Yahoo Finance）：CN 走 tdxrs 的常驻 TCP 客户端，HK/US 走 Yahoo HTTP。TDX 连接生命周期统一在 `tdx_session.rs`：客户端单例、`connect_to_any()` 幂等；**必须关掉 tdxrs 的自动重试**（死 socket 下它会在同一 fd 上重试 4×5s，且 `connected` 不清零导致永不重连）。`TdxSession` 在请求前按「CST 跨天 / 空闲 >120s」换新客户端，传输层失败（断开/读超时/连接池）再换一次并 200ms 后重试；建连用独立锁串行化（`connect_internal` 会 `close_all()`，与借出的连接并发会打乱池计数）。新增 CN 取数入口一律走 `run_tdx`，不要直接调 `connect_to_any`。
+  - **美股实时报价走 v7 quote**：`/v7/finance/quote?...&overnightPrice=true&crumb=` 是唯一带夜盘（23/5 的 Overnight Trading Session）字段的接口；需要 cookie + crumb（`fc.yahoo.com` → `/v1/test/getcrumb`，缓存 1 小时，401 时强制换一次）。v8 chart 只有盘前/盘后，没有 overnight bar 或字段；v7 失败/漏 symbol 时回退 chart。`market_phase` 因此有 `overnight` 与 `overnight_no_data`（20:00–21:00 ET 暂停期只有状态、没有成交，前端显示「夜盘暂无报价」）。
 - `market_clock.rs`：`MarketSession`（PreOpen/MorningTrade/LunchBreak/AfternoonTrade/Closed，含周末）。`recommended_interval()`：交易 2s、盘前 5s、午休 10s、休市 30s；概览另用 `overview_interval()`。
 
 **`hotkey.rs`** — 全局老板键（按下只隐藏主窗口，不动行情条、不改设置）。注册放在 Rust 侧，因为要响应时应用没有任何焦点。
@@ -178,7 +179,7 @@ DataSource → Scheduler → QuoteCache（内存 + SQLite）
 
 自选写操作：`invoke` → Rust → SQLite → 前端重拉；每个影响自选的命令都发 `watchlist-changed`，行情条靠它同步。数据源切换走 `Notify` 立即刷新。
 
-跨窗口设置：`setSetting` 写库并广播 `settings-changed`；ticker 直接 `applyRemoteSetting`，**不得回广播**（会来回弹）。`datasource-changed` 单独一条，因为它还有每窗口的副作用。主题不需要专线：两个窗口各自用本窗口的 `matchMedia` 解析 —— ticker 的窗口没被钉过，读到的是系统真值。
+跨窗口设置：`setSetting` 写库并广播 `settings-changed`；主窗口与 ticker 都监听并 `applyRemoteSetting`，**不得回广播**（会来回弹）。原生入口（托盘、行情条右键）改 `ticker_visible` 后由 Rust 的 `persist_ticker_visible` 统一广播，否则设置页开关不会跟着变。`datasource-changed` 单独一条，因为它还有每窗口的副作用。主题不需要专线：两个窗口各自用本窗口的 `matchMedia` 解析 —— ticker 的窗口没被钉过，读到的是系统真值。
 
 K 线：蜡烛按 `compareRule: 'previous_close'`（红涨绿跌灰平），wick 颜色显式对齐，底部是带 MA5/10/20 的 `VOL`。切股/切周期时主请求由 `AbortController` 丢弃，forward/增量由 `dataEpoch` 丢弃 —— 图表实例与 `allData` 跨标的复用，旧响应的 prepend 会让新标的的图上多出一段旧历史。分钟 K 不做前向翻页（mkline 的 `end_date` 不生效，返回的仍是最近一段）；forward 只把去重后的 bar 交给图表，否则 prepend 会叠出重复段。
 

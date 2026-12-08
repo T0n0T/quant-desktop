@@ -358,7 +358,7 @@ pub fn set_ticker_visible(
 
     if !visible {
         window.hide().map_err(|e| e.to_string())?;
-        let _ = db.set_setting(keys::TICKER_VISIBLE, "0");
+        persist_ticker_visible(app, db, false);
         return Ok(());
     }
 
@@ -377,8 +377,25 @@ pub fn set_ticker_visible(
     // 负坐标扩展屏、任务栏与拔屏后的回退都在 window_bounds 里处理。
     window_bounds::restore_ticker_position(&window, db, height);
 
-    let _ = db.set_setting(keys::TICKER_VISIBLE, "1");
+    persist_ticker_visible(app, db, true);
     Ok(())
+}
+
+/// 把行情条可见性落库并广播给所有窗口。
+///
+/// 原生入口（托盘菜单、行情条右键菜单）改完库后不会经过前端 store，
+/// 设置页的开关只能靠这条事件跟上；主窗口与行情条都监听
+/// `settings-changed` 并就地更新，不会回广播。
+fn persist_ticker_visible(app: &tauri::AppHandle, db: &Database, visible: bool) {
+    let value = if visible { "1" } else { "0" };
+    match db.set_setting(keys::TICKER_VISIBLE, value) {
+        Ok(()) => events::emit_or_warn(
+            app,
+            "settings-changed",
+            serde_json::json!({ "key": keys::TICKER_VISIBLE, "value": value }),
+        ),
+        Err(e) => log::warn!("[ticker] 保存 ticker_visible 失败: {e}"),
+    }
 }
 
 /// Build the logger set for `app_dir`: terminal output plus a log file in the
