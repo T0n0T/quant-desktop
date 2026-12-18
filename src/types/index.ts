@@ -38,6 +38,14 @@ export interface StockBrief {
   category: string;
 }
 
+/** 详情面板展示标的：自选股（WatchItem，带 id）或搜索临时预览（无 id） */
+export interface StockTarget {
+  code: string;
+  market: string;
+  name: string;
+  id?: number;
+}
+
 export interface SectorItem {
   code: string;
   name: string;

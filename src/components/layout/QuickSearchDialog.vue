@@ -1,22 +1,27 @@
 <script setup lang="ts">
 // 全局快捷搜索弹框（Ctrl+K / ⌘K）：
 // 1. 本地秒级过滤自选股，回车直接跳转并打开详情抽屉；
-// 2. 同步检索全市场标的，一键添加到当前分组并查看详情。
+// 2. 同步检索全市场标的，回车/点击整行仅看图（不加入自选），点「+ 加自选」或 Ctrl+Enter 加入当前分组并查看。
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import { NModal, useMessage } from 'naive-ui';
 import { invoke } from '@tauri-apps/api/core';
-import { ArrowRight, CircleAlert, Plus, Search, X } from '@lucide/vue';
+import { ArrowRight, ChartLine, CircleAlert, Plus, Search, X } from '@lucide/vue';
 import type { StockBrief, WatchItem } from '@/types';
 import { useWatchlistStore } from '@/stores/watchlist';
 import { useQuoteStore } from '@/stores/quote';
 import { cnCategory, formatCode, formatQuotePrice, getQuotePrecision } from '@/utils/format';
+import { stockTargetKey } from '@/utils/stockTarget';
 import MarketTag from '@/components/watchlist/MarketTag.vue';
 
 const props = defineProps<{ show: boolean }>();
 const emit = defineEmits<{
   'update:show': [val: boolean];
   'select-stock': [item: WatchItem];
+  'preview-stock': [stock: StockBrief];
 }>();
+
+const isMac = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform);
+const addShortcut = isMac ? '⌘+Enter' : 'Ctrl+Enter';
 
 const watchlist = useWatchlistStore();
 const quoteStore = useQuoteStore();
@@ -52,12 +57,12 @@ const localMatches = computed<WatchItem[]>(() => {
 });
 
 const localKeySet = computed(
-  () => new Set(watchlist.items.map((i) => `${i.market}:${i.code}`)),
+  () => new Set(watchlist.items.map((i) => stockTargetKey(i))),
 );
 
 /** 全市场结果中排除已在自选池里的标的（已在自选池的走上面直达） */
 const remoteOnlyResults = computed<StockBrief[]>(() =>
-  remoteResults.value.filter((s) => !localKeySet.value.has(`${s.market}:${s.code}`)).slice(0, 8),
+  remoteResults.value.filter((s) => !localKeySet.value.has(stockTargetKey(s))).slice(0, 8),
 );
 
 type FlatEntry =
@@ -138,6 +143,11 @@ function handleSelectLocal(item: WatchItem) {
   close();
 }
 
+function handlePreviewRemote(stock: StockBrief) {
+  emit('preview-stock', stock);
+  close();
+}
+
 async function handleAddAndOpen(stock: StockBrief) {
   const targetGroupId = watchlist.groups.some((g) => g.id === watchlist.activeGroupId)
     ? watchlist.activeGroupId
@@ -177,8 +187,10 @@ function handleKeydown(e: KeyboardEvent) {
     e.preventDefault();
     if (entry.kind === 'local') {
       handleSelectLocal(entry.item);
-    } else {
+    } else if (e.ctrlKey || e.metaKey) {
       void handleAddAndOpen(entry.stock);
+    } else {
+      handlePreviewRemote(entry.stock);
     }
   } else if (e.key === 'Escape') {
     e.preventDefault();
@@ -223,7 +235,7 @@ function groupBadge(item: WatchItem): string {
           v-model="keyword"
           type="text"
           class="qs-input"
-          placeholder="搜索自选直达，或输入代码 / 名称添加..."
+          placeholder="搜索代码或名称，回车看图（不加自选）..."
           spellcheck="false"
           autocomplete="off"
         />
@@ -284,22 +296,24 @@ function groupBadge(item: WatchItem): string {
           <div class="qs-section-title">
             <span>全市场标的</span>
             <span v-if="searching" class="qs-section-hint">搜索中...</span>
-            <span v-else class="qs-section-hint">添加到当前分组并查看</span>
+            <span v-else class="qs-section-hint">回车或点击仅看图 · 可点右侧加入自选</span>
           </div>
 
           <div v-if="searchError" class="qs-status warn" role="alert">
             <CircleAlert :size="13" aria-hidden="true" />
             <span>{{ searchError }}</span>
           </div>
-          <div v-else-if="remoteOnlyResults.length > 0" class="qs-list">
-            <button
+          <div v-else-if="remoteOnlyResults.length > 0" class="qs-list" role="listbox" aria-label="全市场标的">
+            <div
               v-for="(s, rIdx) in remoteOnlyResults"
               :key="`r:${s.market}:${s.code}`"
-              type="button"
+              role="option"
+              :aria-selected="activeIndex === localMatches.length + rIdx"
+              tabindex="-1"
               class="qs-row"
               :class="{ active: activeIndex === localMatches.length + rIdx }"
               @mouseenter="activeIndex = localMatches.length + rIdx"
-              @click="handleAddAndOpen(s)"
+              @click="handlePreviewRemote(s)"
             >
               <div class="qs-row-left">
                 <MarketTag :code="s.code" :market="s.market" :category="s.category" />
@@ -307,12 +321,21 @@ function groupBadge(item: WatchItem): string {
                 <span class="qs-code tabular-nums">{{ formatCode(s.code) }}</span>
               </div>
               <div class="qs-row-right">
-                <span class="qs-add-pill">
-                  <Plus :size="11" aria-hidden="true" />
-                  添加并查看
+                <span class="qs-view-pill">
+                  <ChartLine :size="11" aria-hidden="true" />
+                  看图
                 </span>
+                <button
+                  type="button"
+                  class="qs-add-btn"
+                  :title="`加入当前分组并查看 (${addShortcut})`"
+                  @click.stop="handleAddAndOpen(s)"
+                >
+                  <Plus :size="11" aria-hidden="true" />
+                  加自选
+                </button>
               </div>
-            </button>
+            </div>
           </div>
           <div v-else-if="!searching && localMatches.length === 0" class="qs-status">
             未找到匹配「{{ keyword.trim() }}」的标的
@@ -320,13 +343,14 @@ function groupBadge(item: WatchItem): string {
         </template>
 
         <div v-else-if="localMatches.length === 0" class="qs-status">
-          输入代码或名称快速搜索并添加自选股票
+          输入代码或名称即可直接查看图表，或按需加入自选
         </div>
       </div>
 
       <div class="qs-footer">
         <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
-        <span><kbd>Enter</kbd> 确认</span>
+        <span><kbd>Enter</kbd> 看图</span>
+        <span><kbd>{{ addShortcut }}</kbd> 加自选</span>
         <span><kbd>Esc</kbd> 关闭</span>
       </div>
     </div>
@@ -509,7 +533,27 @@ function groupBadge(item: WatchItem): string {
   opacity: 1;
 }
 
-.qs-add-pill {
+.qs-view-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-0);
+  background: var(--color-surface-2);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  transition: color var(--transition-fast), border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+.qs-row.active .qs-view-pill {
+  border-color: color-mix(in srgb, var(--color-accent) 40%, var(--color-border-0));
+  background: var(--color-surface-1);
+  color: var(--color-accent);
+}
+
+.qs-add-btn {
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -518,8 +562,15 @@ function groupBadge(item: WatchItem): string {
   border: 1px solid color-mix(in srgb, var(--color-accent) 40%, var(--color-border-0));
   background: var(--color-accent-dim);
   color: var(--color-accent);
+  font-family: var(--font-sans);
   font-size: var(--text-xs);
   font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+.qs-add-btn:hover {
+  background: color-mix(in srgb, var(--color-accent) 22%, transparent);
+  border-color: var(--color-accent);
 }
 
 .qs-status {

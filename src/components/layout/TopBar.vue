@@ -113,11 +113,11 @@ onUnmounted(() => {
       type="button"
       class="tb-search"
       :aria-label="`快捷搜索股票 (${searchShortcut})`"
-      title="快捷搜索自选或添加股票"
+      title="快捷搜索查看图表或添加自选"
       @click="emit('open-search')"
     >
       <Search :size="13" class="tb-search-icon" aria-hidden="true" />
-      <span class="tb-search-placeholder">搜索代码 / 名称，直达或添加...</span>
+      <span class="tb-search-placeholder">搜索代码 / 名称，看图或添加...</span>
       <kbd class="tb-kbd">{{ searchShortcut }}</kbd>
     </button>
 

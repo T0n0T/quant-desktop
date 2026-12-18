@@ -6,7 +6,8 @@ import { useWatchlistStore } from '@/stores/watchlist';
 import { useQuoteStore } from '@/stores/quote';
 import { useMarketStore } from '@/stores/market';
 import { useSettingsStore } from '@/stores/settings';
-import type { WatchItem } from '@/types';
+import type { StockTarget, WatchItem } from '@/types';
+import { isSameStockTarget } from '@/utils/stockTarget';
 import { Inbox, Plus, Upload } from '@lucide/vue';
 import {
   formatQuoteAmount,
@@ -59,7 +60,7 @@ const indexDetailCoord = inject<{
   registerClearStockFn?: (fn: () => void) => void;
 } | undefined>(CLEAR_INDEX_DETAIL_KEY);
 
-const selectedRow = ref<WatchItem | null>(null);
+const selectedRow = ref<StockTarget | null>(null);
 
 // ── 左右分屏自由调宽（仅宽屏右侧抽屉态生效） ──
 const workspaceRef = ref<HTMLElement | null>(null);
@@ -135,7 +136,7 @@ function onSplitKeydown(e: KeyboardEvent) {
   saveDrawerWidth(clamped);
 }
 
-function selectStock(row: WatchItem) {
+function selectStock(row: StockTarget) {
   indexDetailCoord?.clearIndexDetail();
   // 仅在窄窗口（底部弹窗分栏）下收起市场概览；宽屏右侧抽屉不争纵向高度
   if (typeof window !== 'undefined' && window.innerWidth < 1040) {
@@ -154,7 +155,7 @@ function handleArrowNav(e: KeyboardEvent) {
 
   const list = watchlist.visibleItems;
   if (list.length <= 1) return;
-  const idx = list.findIndex((i) => i.id === selectedRow.value?.id);
+  const idx = list.findIndex((i) => isSameStockTarget(i, selectedRow.value));
   if (idx === -1) return;
 
   const delta = e.key === 'ArrowDown' ? 1 : -1;
@@ -451,7 +452,7 @@ async function confirmDelete() {
   const item = pendingDelete.value;
   pendingDelete.value = null;
   if (item) {
-    if (selectedRow.value?.id === item.id) selectedRow.value = null;
+    if (isSameStockTarget(selectedRow.value, item)) selectedRow.value = null;
     await watchlist.removeStock(item.code, item.market);
   }
 }
@@ -473,7 +474,7 @@ async function handleCtxSelect(key: string) {
     case 'up': await watchlist.moveUp(item.id); break;
     case 'down': await watchlist.moveDown(item.id); break;
     case 'remove':
-      if (selectedRow.value?.id === item.id) selectedRow.value = null;
+      if (isSameStockTarget(selectedRow.value, item)) selectedRow.value = null;
       await watchlist.removeFromActiveGroup(item.id);
       break;
     case 'delete':
@@ -539,12 +540,12 @@ defineExpose({
         :single-line="true"
         :scroll-x="tableScrollX"
         size="small"
-        :row-class-name="(row: WatchItem) => (selectedRow?.id === row.id ? 'watchlist-row-selected' : '')"
+        :row-class-name="(row: WatchItem) => (isSameStockTarget(selectedRow, row) ? 'watchlist-row-selected' : '')"
         :row-props="(row: WatchItem) => ({
           style: 'height: 38px; cursor: pointer;',
           onContextmenu: (e: MouseEvent) => handleContextMenu(e, row),
           onClick: () => {
-            if (selectedRow?.id === row.id) {
+            if (isSameStockTarget(selectedRow, row)) {
               selectedRow = null;
             } else {
               selectStock(row);
@@ -584,7 +585,7 @@ defineExpose({
       @close="selectedRow = null"
     />
 
-    <AddStockDialog v-model:show="showAddDialog" />
+    <AddStockDialog v-model:show="showAddDialog" @preview-stock="selectStock" />
     <ImportWatchlistDialog v-model:show="showImportDialog" />
     <DeleteStockDialog
       :stock-name="pendingDelete?.name ?? null"

@@ -11,7 +11,7 @@ import { defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, ref } 
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useSettingsStore } from '@/stores/settings';
 import { useWatchlistStore } from '@/stores/watchlist';
-import type { WatchItem } from '@/types';
+import type { StockBrief, WatchItem } from '@/types';
 import { CircleAlert, RefreshCw, TriangleAlert } from '@lucide/vue';
 import { prefetchWhenIdle } from '@/utils/prefetch';
 import { CLEAR_INDEX_DETAIL_KEY } from '@/utils/keys';
@@ -71,6 +71,17 @@ async function handleQuickSelectStock(item: WatchItem) {
   }
   await nextTick();
   watchlistTableRef.value?.selectStock(item);
+}
+
+/** 快捷搜索直接看图：不加入自选、不切换当前分组，直接在右侧详情抽屉预览 */
+async function handleQuickPreviewStock(stock: StockBrief) {
+  clearIndexDetailFn.value?.();
+  await nextTick();
+  watchlistTableRef.value?.selectStock({
+    code: stock.code,
+    market: stock.market,
+    name: stock.name,
+  });
 }
 
 let unlistenOpenSettings: UnlistenFn | null = null;
@@ -158,6 +169,7 @@ defineEmits<{
       v-if="!showSettings"
       v-model:show="showQuickSearch"
       @select-stock="handleQuickSelectStock"
+      @preview-stock="handleQuickPreviewStock"
     />
   </div>
 </template>

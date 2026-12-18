@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
-import type { WatchItem, PeriodType, SubIndicatorType, MainOverlayType } from '@/types';
+import { ref, computed, watch, onUnmounted } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
+import { useMessage } from 'naive-ui';
+import type { Quote, StockTarget, WatchItem, PeriodType, SubIndicatorType, MainOverlayType } from '@/types';
 import { useQuoteStore } from '@/stores/quote';
 import { useWatchlistStore } from '@/stores/watchlist';
+import { useSettingsStore } from '@/stores/settings';
 import { useMinuteKUnavailable } from '@/composables/minutePeriod';
 import { useEscapeKey } from '@/composables/useEscapeKey';
 import {
@@ -13,7 +16,9 @@ import {
   formatUsExtendedMove,
   getQuotePrecision,
 } from '@/utils/format';
-import { ChevronDown, ChevronUp, Radio, X } from '@lucide/vue';
+import { loadDepthCollapsed, saveDepthCollapsed } from '@/utils/depth';
+import { isSameStockTarget, resolveQuotePollIntervalMs } from '@/utils/stockTarget';
+import { ChevronDown, ChevronUp, Plus, Radio, X } from '@lucide/vue';
 import MarketTag from '@/components/watchlist/MarketTag.vue';
 import StockSummary from './StockSummary.vue';
 import DepthPanel from './DepthPanel.vue';
@@ -24,7 +29,7 @@ import SubIndicatorSwitcher from './SubIndicatorSwitcher.vue';
 import MainOverlaySwitcher from './MainOverlaySwitcher.vue';
 
 const props = defineProps<{
-  item: WatchItem;
+  item: StockTarget;
 }>();
 
 const emit = defineEmits<{
@@ -33,22 +38,98 @@ const emit = defineEmits<{
 
 const quoteStore = useQuoteStore();
 const watchlist = useWatchlistStore();
+const settings = useSettingsStore();
+const message = useMessage();
 
-const quote = computed(() => quoteStore.getQuote(props.item.code, props.item.market));
+/** 若标的在自选池中（含预览后刚点加自选），实时关联数据库记录以同步播报开关 */
+const watchedItem = computed<WatchItem | null>(() => {
+  if (props.item.id != null) {
+    return watchlist.itemsById.get(props.item.id) ?? null;
+  }
+  return watchlist.items.find((i) => isSameStockTarget(i, props.item)) ?? null;
+});
+const isWatched = computed(() => watchedItem.value !== null);
 
-/** 从 store 中读实时 ticker_enabled，确保开关点击后图标状态立刻同步 */
-const liveItem = computed(
-  () => watchlist.itemsById.get(props.item.id) ?? props.item,
+const storeQuote = computed(() => quoteStore.getQuote(props.item.code, props.item.market));
+const previewQuote = ref<Quote | null>(null);
+const quote = computed(() => storeQuote.value ?? previewQuote.value);
+
+const displayName = computed(
+  () => watchedItem.value?.name || props.item.name || quote.value?.name || props.item.code,
+);
+const hasDepth = computed(
+  () => props.item.market === 'CN' && cnCategory(props.item.code) !== 'ZS',
 );
 
 const activePeriod = ref<PeriodType>('minute');
 const activeSubIndicator = ref<SubIndicatorType>('VOL');
 const activeMainOverlay = ref<MainOverlayType>('MA');
-/** 允许用户一键收起五档盘口以获得更大 K 线视野 */
-const depthCollapsed = ref(false);
+/** 允许用户一键收起五档盘口以获得更大图表视野，并记住偏好 */
+const depthCollapsed = ref(loadDepthCollapsed());
+const addingToWatchlist = ref(false);
 
 useMinuteKUnavailable(activePeriod);
 useEscapeKey(() => emit('close'));
+
+// ── 非自选（临时预览）标的按需轮询实时报价 ──
+// 自选池内的标的由后端 Scheduler 统一推送到 quoteStore；临时预览标的不会写入自选与缓存，
+// 在此按需拉取单股报价，一旦加入自选且 Scheduler 推回首帧后自动停轮询。
+let quoteTimer: ReturnType<typeof setInterval> | null = null;
+let quoteEpoch = 0;
+
+function stopPreviewQuotePoll() {
+  if (quoteTimer !== null) {
+    clearInterval(quoteTimer);
+    quoteTimer = null;
+  }
+}
+
+async function fetchPreviewQuote() {
+  const epoch = quoteEpoch;
+  try {
+    const res = await invoke<Quote | null>('get_stock_quote', {
+      code: props.item.code,
+      market: props.item.market,
+    });
+    if (epoch !== quoteEpoch) return;
+    if (res) previewQuote.value = res;
+  } catch (e) {
+    if (epoch !== quoteEpoch) return;
+    console.warn('[StockDetail] get_stock_quote failed:', e);
+  }
+}
+
+function syncPreviewQuotePoll() {
+  stopPreviewQuotePoll();
+  if (storeQuote.value) return;
+  void fetchPreviewQuote();
+  quoteTimer = setInterval(
+    () => void fetchPreviewQuote(),
+    resolveQuotePollIntervalMs(props.item.market),
+  );
+}
+
+watch(
+  () => [props.item.code, props.item.market, settings.activeDatasource, storeQuote.value != null] as const,
+  ([code, market, ds, hasStoreQuote], prev) => {
+    const targetChanged = !prev || prev[0] !== code || prev[1] !== market || prev[2] !== ds;
+    if (targetChanged) {
+      quoteEpoch += 1;
+      previewQuote.value = null;
+    }
+    if (hasStoreQuote) {
+      stopPreviewQuotePoll();
+    } else {
+      syncPreviewQuotePoll();
+    }
+  },
+  { immediate: true },
+);
+
+onUnmounted(() => {
+  quoteEpoch += 1;
+  stopPreviewQuotePoll();
+});
 
 const changePct = computed(() => quote.value?.regular_change_pct ?? quote.value?.change_pct ?? null);
 const isUp = computed(() => (quote.value ? (changePct.value ?? quote.value.change_pct) >= 0 : true));
@@ -84,7 +165,41 @@ const extendedMove = computed(() => {
 });
 
 function toggleTickerEnabled() {
-  void watchlist.setTickerEnabled(liveItem.value.id, !liveItem.value.ticker_enabled);
+  if (!watchedItem.value) return;
+  void watchlist.setTickerEnabled(watchedItem.value.id, !watchedItem.value.ticker_enabled);
+}
+
+function toggleDepthCollapsed() {
+  depthCollapsed.value = !depthCollapsed.value;
+  saveDepthCollapsed(depthCollapsed.value);
+}
+
+async function handleAddToWatchlist() {
+  if (addingToWatchlist.value || isWatched.value) return;
+  const targetGroupId = watchlist.groups.some((g) => g.id === watchlist.activeGroupId)
+    ? watchlist.activeGroupId
+    : watchlist.defaultGroupId;
+  addingToWatchlist.value = true;
+  try {
+    await watchlist.addStock(
+      props.item.code,
+      props.item.market,
+      displayName.value,
+      [targetGroupId],
+    );
+    if (watchlist.error) {
+      message.error(watchlist.error);
+      return;
+    }
+    const groupName = watchlist.groupName(targetGroupId);
+    message.success(
+      groupName ? `已将「${displayName.value}」加入「${groupName}」` : `已添加「${displayName.value}」`,
+    );
+  } catch (e) {
+    message.error(`添加失败: ${e}`);
+  } finally {
+    addingToWatchlist.value = false;
+  }
 }
 </script>
 
@@ -95,8 +210,13 @@ function toggleTickerEnabled() {
       <div class="detail-identity">
         <div class="detail-title-row">
           <MarketTag :code="item.code" :market="item.market" :category="cnCategory(item.code)" />
-          <span class="detail-name">{{ item.name }}</span>
+          <span class="detail-name">{{ displayName }}</span>
           <span class="detail-code tabular-nums">{{ formatCode(item.code) }}</span>
+          <span
+            v-if="!isWatched"
+            class="preview-badge"
+            title="当前仅为临时看图，未加入自选列表"
+          >未加自选</span>
         </div>
 
         <div class="detail-quote-row">
@@ -123,23 +243,36 @@ function toggleTickerEnabled() {
 
       <div class="detail-actions">
         <button
+          v-if="watchedItem"
           type="button"
           class="detail-action-btn"
-          :class="{ active: liveItem.ticker_enabled }"
-          :aria-pressed="liveItem.ticker_enabled"
-          :title="liveItem.ticker_enabled ? '已在行情条轮播中，点击移出' : '加入桌面行情条轮播'"
+          :class="{ active: watchedItem.ticker_enabled }"
+          :aria-pressed="watchedItem.ticker_enabled"
+          :title="watchedItem.ticker_enabled ? '已在行情条轮播中，点击移出' : '加入桌面行情条轮播'"
           @click="toggleTickerEnabled"
         >
           <Radio :size="12" aria-hidden="true" />
-          <span>{{ liveItem.ticker_enabled ? '播报中' : '播报' }}</span>
+          <span>{{ watchedItem.ticker_enabled ? '播报中' : '播报' }}</span>
         </button>
 
         <button
-          v-if="item.market === 'CN'"
+          v-else
+          type="button"
+          class="detail-action-btn detail-add-btn"
+          :disabled="addingToWatchlist"
+          title="将此标的加入当前自选分组"
+          @click="handleAddToWatchlist"
+        >
+          <Plus :size="12" aria-hidden="true" />
+          <span>{{ addingToWatchlist ? '添加中...' : '加自选' }}</span>
+        </button>
+
+        <button
+          v-if="hasDepth"
           type="button"
           class="detail-action-btn depth-toggle-btn"
           :title="depthCollapsed ? '展开五档盘口' : '收起五档盘口，放大图表'"
-          @click="depthCollapsed = !depthCollapsed"
+          @click="toggleDepthCollapsed"
         >
           <span>五档</span>
           <ChevronUp v-if="!depthCollapsed" :size="12" aria-hidden="true" />
@@ -161,7 +294,7 @@ function toggleTickerEnabled() {
     <!-- Single-row compact summary -->
     <StockSummary v-if="quote" :quote="quote" />
 
-    <!-- Main body: Chart + Classic Vertical Order Book -->
+    <!-- Main body: Chart + Compact Order Book -->
     <div class="detail-body">
       <div class="detail-chart-pane">
         <div class="chart-toolbar">
@@ -181,14 +314,14 @@ function toggleTickerEnabled() {
           v-if="activePeriod === 'minute'"
           :code="item.code"
           :market="item.market"
-          :name="item.name"
+          :name="displayName"
           :prev-close="quote ? quote.price - quote.change : undefined"
         />
         <KLineChart
           v-else
           :code="item.code"
           :market="item.market"
-          :name="item.name"
+          :name="displayName"
           :period="activePeriod"
           :sub-indicator="activeSubIndicator"
           :main-overlay="activeMainOverlay"
@@ -196,7 +329,7 @@ function toggleTickerEnabled() {
       </div>
 
       <DepthPanel
-        v-if="item.market === 'CN' && !depthCollapsed"
+        v-if="hasDepth && !depthCollapsed"
         class="detail-depth-pane"
         :code="item.code"
         :market="item.market"
@@ -255,6 +388,17 @@ function toggleTickerEnabled() {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--color-text-tertiary);
+  flex-shrink: 0;
+}
+.preview-badge {
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-2);
+  border: 1px solid var(--color-border-0);
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
@@ -331,6 +475,21 @@ function toggleTickerEnabled() {
   border-color: color-mix(in srgb, var(--color-accent) 35%, transparent);
   color: var(--color-accent);
   font-weight: var(--font-weight-medium);
+}
+.detail-action-btn.detail-add-btn {
+  background: var(--color-accent-dim);
+  border-color: color-mix(in srgb, var(--color-accent) 40%, var(--color-border-0));
+  color: var(--color-accent);
+  font-weight: var(--font-weight-medium);
+}
+.detail-action-btn.detail-add-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-accent) 18%, transparent);
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+.detail-action-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .detail-close {

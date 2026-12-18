@@ -1,5 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import { computeOrderBook, formatWeibi } from './depth';
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  DEPTH_COLLAPSED_STORAGE_KEY,
+  computeOrderBook,
+  formatWeibi,
+  loadDepthCollapsed,
+  saveDepthCollapsed,
+} from './depth';
 
 describe('computeOrderBook', () => {
   it('空盘口返回 5 卖 5 买占位、weibi 为 null 且 bidRatio 居中 50', () => {
@@ -71,5 +78,19 @@ describe('formatWeibi', () => {
     expect(formatWeibi(-12.04)).toBe('-12.0%');
     expect(formatWeibi(0)).toBe('0.0%');
     expect(formatWeibi(null)).toBe('--');
+  });
+});
+
+describe('depth collapsed persistence', () => {
+  afterEach(() => {
+    window.localStorage.removeItem(DEPTH_COLLAPSED_STORAGE_KEY);
+  });
+
+  it('默认展开（false），保存并回读折叠状态', () => {
+    expect(loadDepthCollapsed()).toBe(false);
+    saveDepthCollapsed(true);
+    expect(loadDepthCollapsed()).toBe(true);
+    saveDepthCollapsed(false);
+    expect(loadDepthCollapsed()).toBe(false);
   });
 });

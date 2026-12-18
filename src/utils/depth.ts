@@ -62,3 +62,21 @@ export function formatWeibi(weibi: number | null): string {
   const sign = weibi > 0 ? '+' : '';
   return `${sign}${weibi.toFixed(1)}%`;
 }
+
+export const DEPTH_COLLAPSED_STORAGE_KEY = 'quant:detail-depth-collapsed';
+
+export function loadDepthCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(DEPTH_COLLAPSED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveDepthCollapsed(collapsed: boolean): void {
+  try {
+    window.localStorage.setItem(DEPTH_COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
+  } catch {
+    // 隐私模式或测试环境无 localStorage 时静默跳过
+  }
+}

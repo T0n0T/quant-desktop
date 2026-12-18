@@ -11,7 +11,10 @@ import MarketTag from './MarketTag.vue';
 import GroupPicker from './GroupPicker.vue';
 
 const props = defineProps<{ show: boolean }>();
-const emit = defineEmits<{ (e: 'update:show', val: boolean): void }>();
+const emit = defineEmits<{
+  'update:show': [val: boolean];
+  'preview-stock': [stock: StockBrief];
+}>();
 const message = useMessage();
 const watchlist = useWatchlistStore();
 
@@ -115,6 +118,11 @@ function missingGroupsFor(stock: StockBrief): WatchGroup[] {
   return selectedGroups.value.filter((g) => !memberOf.has(g.id));
 }
 
+function handlePreview(stock: StockBrief) {
+  emit('preview-stock', stock);
+  emit('update:show', false);
+}
+
 async function handleAdd(stock: StockBrief) {
   if (selectedGroups.value.length === 0) {
     message.warning('请先选择要加入的分组');
@@ -153,7 +161,7 @@ async function handleAdd(stock: StockBrief) {
   <NModal :show="props.show" :auto-focus="false" @update:show="emit('update:show', $event)">
     <NCard
       title="添加自选"
-      style="width: 400px;"
+      style="width: 430px;"
       closable
       @close="emit('update:show', false)"
       :bordered="false"
@@ -190,7 +198,7 @@ async function handleAdd(stock: StockBrief) {
           <div v-if="results.length > 0" class="results-list">
             <div
               v-for="s in results"
-              :key="s.code"
+              :key="`${s.market}:${s.code}`"
               class="result-item"
               @click="handleAdd(s)"
             >
@@ -199,12 +207,22 @@ async function handleAdd(stock: StockBrief) {
                 <span class="result-name">{{ s.name }}</span>
                 <span class="result-code tabular-nums">{{ formatCode(s.code) }}</span>
               </div>
-              <span v-if="missingGroupsFor(s).length === 0" class="result-state">
-                已在所选分组
-              </span>
-              <button v-else class="result-add-btn" @click.stop="handleAdd(s)">
-                添加
-              </button>
+              <div class="result-actions">
+                <button
+                  type="button"
+                  class="result-preview-btn"
+                  title="不加入自选，直接查看图表"
+                  @click.stop="handlePreview(s)"
+                >
+                  看图
+                </button>
+                <span v-if="missingGroupsFor(s).length === 0" class="result-state">
+                  已在所选分组
+                </span>
+                <button v-else type="button" class="result-add-btn" @click.stop="handleAdd(s)">
+                  添加
+                </button>
+              </div>
             </div>
           </div>
 
@@ -252,6 +270,31 @@ async function handleAdd(stock: StockBrief) {
 }
 .result-item:last-child { border-bottom: none; }
 .result-item:hover { background: var(--color-surface-2); }
+.result-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.result-preview-btn {
+  padding: 2px 8px;
+  border: 1px solid var(--color-border-1);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-family: var(--font-sans);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color var(--transition-fast), border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+.result-preview-btn:hover {
+  color: var(--color-text-primary);
+  border-color: var(--color-accent);
+  background: var(--color-surface-2);
+}
 .result-add-btn {
   padding: 2px 10px;
   border: 1px solid var(--color-accent);
@@ -278,17 +321,19 @@ async function handleAdd(stock: StockBrief) {
 .result-info {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2);
+  flex: 1;
   overflow: hidden;
   min-width: 0;
-  max-width: 280px;
 }
 .result-name {
   font-size: var(--text-md);
   font-weight: var(--font-weight-medium);
   color: var(--color-text-primary);
   line-height: 1.4;
-  word-break: break-all;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .result-code {
   font-size: var(--text-xs);

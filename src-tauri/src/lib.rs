@@ -1004,6 +1004,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::quote::get_quotes,
             commands::quote::get_indices,
+            commands::quote::get_stock_quote,
             commands::quote::get_depth,
             commands::quote::get_intraday,
             commands::quote::get_kline,
