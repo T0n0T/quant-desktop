@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, defineComponent, h, inject, onMounted, ref } from 'vue';
+import { computed, defineAsyncComponent, defineComponent, h, inject, onMounted, onUnmounted, ref } from 'vue';
 import { NButton, NDataTable, NDropdown, useMessage } from 'naive-ui';
 import type { DataTableColumns, DropdownOption } from 'naive-ui';
 import { useWatchlistStore } from '@/stores/watchlist';
@@ -19,6 +19,14 @@ import {
   getQuotePrecision,
 } from '@/utils/format';
 import { columnLabel, type ColumnKey } from '@/utils/prefs';
+import {
+  clampDrawerWidth,
+  computeDraggedWidth,
+  defaultDrawerWidth,
+  getDrawerBounds,
+  loadSavedDrawerWidth,
+  saveDrawerWidth,
+} from '@/utils/splitPane';
 import AddStockDialog from './AddStockDialog.vue';
 import ImportWatchlistDialog from './ImportWatchlistDialog.vue';
 import DeleteStockDialog from './DeleteStockDialog.vue';
@@ -28,10 +36,6 @@ import DetailLoading from '@/components/detail/DetailLoading.vue';
 import { prefetchWhenIdle } from '@/utils/prefetch';
 import { CLEAR_INDEX_DETAIL_KEY } from '@/utils/keys';
 
-/**
- * 详情面板懒加载：它（经 KLineChart）把 klinecharts 整包带进来，约 235KB，
- * 只在点开某一行时才用得上。空闲时预取，避免首次点击等 chunk。
- */
 const loadStockDetail = () => import('@/components/detail/StockDetail.vue');
 
 const StockDetail = defineAsyncComponent({
@@ -55,43 +59,158 @@ const indexDetailCoord = inject<{
   registerClearStockFn?: (fn: () => void) => void;
 } | undefined>(CLEAR_INDEX_DETAIL_KEY);
 
+const selectedRow = ref<WatchItem | null>(null);
+
+// ── 左右分屏自由调宽（仅宽屏右侧抽屉态生效） ──
+const workspaceRef = ref<HTMLElement | null>(null);
+const workspaceWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1388);
+const savedDrawerWidth = ref<number | null>(loadSavedDrawerWidth());
+const isDraggingSplit = ref(false);
+let splitDragStartX = 0;
+let splitDragStartWidth = 0;
+let workspaceObserver: ResizeObserver | null = null;
+
+const drawerBounds = computed(() => getDrawerBounds(workspaceWidth.value));
+const drawerWidth = computed(() =>
+  savedDrawerWidth.value !== null
+    ? clampDrawerWidth(savedDrawerWidth.value, workspaceWidth.value)
+    : defaultDrawerWidth(workspaceWidth.value),
+);
+
+function setBodyDraggingCursor(active: boolean) {
+  document.body.style.cursor = active ? 'col-resize' : '';
+  document.body.style.userSelect = active ? 'none' : '';
+}
+
+function onSplitPointerDown(e: PointerEvent) {
+  if (e.button !== 0) return;
+  const el = e.currentTarget as HTMLElement | null;
+  if (!el) return;
+  e.preventDefault();
+  workspaceWidth.value = workspaceRef.value?.clientWidth || window.innerWidth;
+  splitDragStartX = e.clientX;
+  splitDragStartWidth = drawerWidth.value;
+  isDraggingSplit.value = true;
+  setBodyDraggingCursor(true);
+  el.setPointerCapture(e.pointerId);
+}
+
+function onSplitPointerMove(e: PointerEvent) {
+  if (!isDraggingSplit.value) return;
+  savedDrawerWidth.value = computeDraggedWidth(
+    splitDragStartWidth,
+    splitDragStartX,
+    e.clientX,
+    workspaceWidth.value,
+  );
+}
+
+function onSplitPointerUp(e: PointerEvent) {
+  if (!isDraggingSplit.value) return;
+  isDraggingSplit.value = false;
+  setBodyDraggingCursor(false);
+  const el = e.currentTarget as HTMLElement | null;
+  if (el && el.hasPointerCapture(e.pointerId)) {
+    el.releasePointerCapture(e.pointerId);
+  }
+  saveDrawerWidth(drawerWidth.value);
+}
+
+function resetDrawerWidth() {
+  savedDrawerWidth.value = null;
+  saveDrawerWidth(null);
+}
+
+function onSplitKeydown(e: KeyboardEvent) {
+  const step = e.shiftKey ? 48 : 24;
+  let next: number | null = null;
+  if (e.key === 'ArrowLeft') next = drawerWidth.value + step;
+  else if (e.key === 'ArrowRight') next = drawerWidth.value - step;
+  else if (e.key === 'Home') next = drawerBounds.value.min;
+  else if (e.key === 'End') next = drawerBounds.value.max;
+  if (next === null) return;
+  e.preventDefault();
+  const clamped = clampDrawerWidth(next, workspaceWidth.value);
+  savedDrawerWidth.value = clamped;
+  saveDrawerWidth(clamped);
+}
+
+function selectStock(row: WatchItem) {
+  indexDetailCoord?.clearIndexDetail();
+  // 仅在窄窗口（底部弹窗分栏）下收起市场概览；宽屏右侧抽屉不争纵向高度
+  if (typeof window !== 'undefined' && window.innerWidth < 1040) {
+    market.setExpanded(false);
+  }
+  selectedRow.value = row;
+}
+
+/** 详情打开期间支持 ↑ / ↓ 方向键快速切换上下自选股 */
+function handleArrowNav(e: KeyboardEvent) {
+  if (!selectedRow.value) return;
+  if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+  if (showAddDialog.value || showImportDialog.value || pendingDelete.value || showCtxMenu.value) return;
+  const tag = (e.target as HTMLElement | null)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement | null)?.isContentEditable) return;
+
+  const list = watchlist.visibleItems;
+  if (list.length <= 1) return;
+  const idx = list.findIndex((i) => i.id === selectedRow.value?.id);
+  if (idx === -1) return;
+
+  const delta = e.key === 'ArrowDown' ? 1 : -1;
+  const nextIdx = (idx + delta + list.length) % list.length;
+  e.preventDefault();
+  selectedRow.value = list[nextIdx];
+}
+
 onMounted(() => {
   indexDetailCoord?.registerClearStockFn?.(() => {
     selectedRow.value = null;
   });
+  window.addEventListener('keydown', handleArrowNav);
+  if (typeof ResizeObserver !== 'undefined' && workspaceRef.value) {
+    workspaceWidth.value = workspaceRef.value.clientWidth || window.innerWidth;
+    workspaceObserver = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (w && w > 0) workspaceWidth.value = Math.round(w);
+    });
+    workspaceObserver.observe(workspaceRef.value);
+  }
   prefetchWhenIdle(loadStockDetail);
 });
 
-const selectedRow = ref<WatchItem | null>(null);
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleArrowNav);
+  workspaceObserver?.disconnect();
+  workspaceObserver = null;
+  if (isDraggingSplit.value) {
+    isDraggingSplit.value = false;
+    setBodyDraggingCursor(false);
+  }
+});
 
 // ── 列定义 ──
-// 表格列按设置里的 key 顺序动态拼装。宽度写死而不是自适应：金融数据列需要
-// 数字成列对齐（tabular-nums），自适应宽度会让每次行情跳动都重排列宽。
+// 金融数据列统一右对齐 + tabular-nums，保证小数点纵向成列对齐。
 
 const COLUMN_WIDTHS: Record<ColumnKey, number> = {
-  code: 76,
-  name: 190,
-  price: 100,
-  change_pct: 100,
-  change: 90,
-  volume: 90,
-  turnover: 100,
-  turnover_rate: 80,
+  code: 74,
+  name: 176,
+  price: 92,
+  change_pct: 98,
+  change: 82,
+  volume: 88,
+  turnover: 90,
+  turnover_rate: 76,
 };
 
-/** 涨跌色列。统一走 .pct-col 的 up/down 类，配色方案切换时无需改这里。 */
 function coloredPct(row: WatchItem, text: string, changePct?: number) {
   const q = quoteStore.getQuote(row.code, row.market);
-  if (!q) return '--';
+  if (!q) return h('span', { class: 'num-na tabular-nums' }, '--');
   const direction = changePct ?? q.change_pct;
-  return h('span', { class: `pct-col ${direction >= 0 ? 'up' : 'down'}` }, text);
+  return h('span', { class: `pct-col tabular-nums ${direction >= 0 ? 'up' : 'down'}` }, text);
 }
 
-function quotePriceCell(row: WatchItem, text: string) {
-  return coloredPct(row, text);
-}
-
-/** 涨跌幅列固定为双行高度，扩展时段标签只出现在美股的数字下方。 */
+/** 涨跌幅采用低饱和语义药丸徽章，美股扩展时段副标收在其下方 */
 function quoteChangeCell(row: WatchItem, text: string, changePct?: number) {
   const quote = quoteStore.getQuote(row.code, row.market);
   const move = quote && formatUsExtendedMove(
@@ -101,13 +220,17 @@ function quoteChangeCell(row: WatchItem, text: string, changePct?: number) {
     quote.post_market_change_pct,
     quote.overnight_change_pct,
   );
+  const direction = changePct ?? quote?.change_pct ?? 0;
   return h('span', { class: 'quote-change-cell' }, [
-    quote ? coloredPct(row, text, changePct) : h('span', '--'),
-    h('span', {
-      class: ['quote-session-label', move ? `phase-${move.phase}` : 'is-empty'],
-      title: move?.text,
-      'aria-hidden': move ? undefined : 'true',
-    }, move?.text ?? ''),
+    quote
+      ? h('span', { class: `pct-pill tabular-nums ${direction >= 0 ? 'up' : 'down'}` }, text)
+      : h('span', { class: 'num-na tabular-nums' }, '--'),
+    move
+      ? h('span', {
+        class: ['quote-session-label', `phase-${move.phase}`],
+        title: move.text,
+      }, move.text)
+      : null,
   ]);
 }
 
@@ -116,7 +239,6 @@ function displayChangePct(row: WatchItem) {
   return quote?.regular_change_pct ?? quote?.change_pct ?? 0;
 }
 
-/** 可排序的数值列。排除 code/name —— 它们是字符串，做减法没有意义。 */
 type NumericColumnKey = 'price' | 'change_pct' | 'change' | 'volume' | 'turnover' | 'turnover_rate';
 
 function sorterOf(key: NumericColumnKey) {
@@ -138,7 +260,7 @@ function buildColumn(key: ColumnKey): DataTableColumns<WatchItem>[number] {
     case 'code':
       return {
         title, key, width,
-        render: (row) => h('span', { class: 'code-text' }, formatCode(row.code)),
+        render: (row) => h('span', { class: 'code-text tabular-nums' }, formatCode(row.code)),
       };
     case 'name':
       return {
@@ -150,16 +272,16 @@ function buildColumn(key: ColumnKey): DataTableColumns<WatchItem>[number] {
       };
     case 'price':
       return {
-        title, key, width, sorter: sorterOf('price'),
+        title, key, width, align: 'right', sorter: sorterOf('price'),
         render: (row) => {
           const q = quoteStore.getQuote(row.code, row.market);
-          if (!q) return '--';
-          return quotePriceCell(row, formatQuotePrice(q.price, row.market, '--', getQuotePrecision(row.code, q.price)));
+          if (!q) return h('span', { class: 'num-na tabular-nums' }, '--');
+          return coloredPct(row, formatQuotePrice(q.price, row.market, '--', getQuotePrecision(row.code, q.price)));
         },
       };
     case 'change_pct':
       return {
-        title, key, width, sorter: sorterOf('change_pct'),
+        title, key, width, align: 'right', sorter: sorterOf('change_pct'),
         render: (row) => {
           const q = quoteStore.getQuote(row.code, row.market);
           const changePct = q?.regular_change_pct ?? q?.change_pct;
@@ -172,51 +294,43 @@ function buildColumn(key: ColumnKey): DataTableColumns<WatchItem>[number] {
       };
     case 'change':
       return {
-        title, key, width, sorter: sorterOf('change'),
+        title, key, width, align: 'right', sorter: sorterOf('change'),
         render: (row) => {
           const q = quoteStore.getQuote(row.code, row.market);
-          if (!q) return '--';
+          if (!q) return h('span', { class: 'num-na tabular-nums' }, '--');
           return coloredPct(row, formatQuoteChange(q.change, row.market, '--', getQuotePrecision(row.code, q.change)));
         },
       };
     case 'volume':
       return {
-        title, key, width, sorter: sorterOf('volume'),
+        title, key, width, align: 'right', sorter: sorterOf('volume'),
         render: (row) => {
           const q = quoteStore.getQuote(row.code, row.market);
-          if (!q || q.volume == null) return '--';
-          return h('span', formatQuoteVolume(q.volume, row.market));
+          if (!q || q.volume == null) return h('span', { class: 'num-na tabular-nums' }, '--');
+          return h('span', { class: 'num-muted tabular-nums' }, formatQuoteVolume(q.volume, row.market));
         },
       };
     case 'turnover':
       return {
-        title, key, width, sorter: sorterOf('turnover'),
+        title, key, width, align: 'right', sorter: sorterOf('turnover'),
         render: (row) => {
           const q = quoteStore.getQuote(row.code, row.market);
-          if (!q || q.turnover == null) return '--';
-          return h('span', formatQuoteAmount(q.turnover, row.market, '0'));
+          if (!q || q.turnover == null) return h('span', { class: 'num-na tabular-nums' }, '--');
+          return h('span', { class: 'num-muted tabular-nums' }, formatQuoteAmount(q.turnover, row.market, '0'));
         },
       };
     case 'turnover_rate':
       return {
-        title, key, width, sorter: sorterOf('turnover_rate'),
+        title, key, width, align: 'right', sorter: sorterOf('turnover_rate'),
         render: (row) => {
           const q = quoteStore.getQuote(row.code, row.market);
-          if (!q || q.turnover_rate == null) return '--';
-          return h('span', `${q.turnover_rate.toFixed(2)}%`);
+          if (!q || q.turnover_rate == null) return h('span', { class: 'num-na tabular-nums' }, '--');
+          return h('span', { class: 'num-muted tabular-nums' }, `${q.turnover_rate.toFixed(2)}%`);
         },
       };
   }
 }
 
-/**
- * 列配置 + 默认排序一起决定表格形态。
- *
- * `defaultSortOrder` 是 naive-ui 的**非受控**初值：只在表格挂载时生效一次。
- * 这正好符合「默认排序」的语义（点列头临时改排，不该被设置覆盖），但代价是
- * 改完设置必须重新挂载表格才生效 —— AppLayout 用 v-if 切换设置页与看盘界面，
- * 返回时表格本来就会重建，所以这点自动成立。
- */
 const columns = computed<DataTableColumns<WatchItem>>(() => {
   const def = settings.watchlistDefaultSort;
   return settings.watchlistColumns.map((key) => {
@@ -228,6 +342,11 @@ const columns = computed<DataTableColumns<WatchItem>>(() => {
   });
 });
 
+/** 侧抽屉展开导致左列偏窄时保证各数值列不挤压变形，平滑允许横向滚动 */
+const tableScrollX = computed(() =>
+  settings.watchlistColumns.reduce((sum, key) => sum + COLUMN_WIDTHS[key], 0),
+);
+
 // ── 右键菜单 ──
 
 const ctxX = ref(0);
@@ -237,7 +356,6 @@ const showCtxMenu = ref(false);
 
 function handleContextMenu(e: MouseEvent, row: WatchItem) {
   e.preventDefault();
-  // 菜单大致尺寸，用来把位置夹进视口
   const menuW = 176;
   const menuH = 230;
   ctxX.value = Math.min(e.clientX, window.innerWidth - menuW);
@@ -246,16 +364,10 @@ function handleContextMenu(e: MouseEvent, row: WatchItem) {
   showCtxMenu.value = true;
 }
 
-/** 当前分组里的位置，用于禁用首/末行的上移/下移。 */
 const ctxIndex = computed(() =>
   ctxItem.value ? watchlist.visibleItems.findIndex((i) => i.id === ctxItem.value!.id) : -1,
 );
 
-/**
- * 「从本组移除」在只剩这一个分组时与「删除自选」是同一件事（后端会连股票
- * 一起删掉），菜单里直接不出现这一项 —— 两条同名菜单项只会让人以为其中一个
- * 更轻。删除的确认交给「删除自选」那条统一做。
- */
 const isOnlyGroup = computed(() => {
   if (!ctxItem.value) return false;
   return watchlist.groupsOf(ctxItem.value.id).length <= 1;
@@ -287,15 +399,10 @@ const iconDelete = () => h('svg', { viewBox: '0 0 16 16', width: 14, height: 14,
   h('path', { d: 'M10 7v4' }),
   h('path', { d: 'M4 4l1 9h6l1-9' }),
 ]);
-
 const checkMark = () => h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 2, style: 'vertical-align:middle;margin-right:6px' }, [
   h('polyline', { points: '3 8.5 6.5 12 13 4' }),
 ]);
 
-/**
- * 「添加到分组」子菜单：多归属，所以是**勾选**而不是单选移动。
- * 勾选状态来自每只股票当前的分组集合。
- */
 const groupOptions = computed<DropdownOption[]>(() => {
   const item = ctxItem.value;
   if (!item) return [];
@@ -303,7 +410,6 @@ const groupOptions = computed<DropdownOption[]>(() => {
   return watchlist.groups.map((g) => ({
     key: `grp:${g.id}`,
     label: g.name,
-    // naive-ui 的 dropdown 没有 checkbox 类型，用 icon 位置画勾
     icon: memberOf.has(g.id) ? checkMark : undefined,
   }));
 });
@@ -315,7 +421,6 @@ const ctxOptions = computed<DropdownOption[]>(() => [
   { type: 'divider', key: 'd1' },
   { label: '添加到分组', key: 'groups', icon: iconFolder, children: groupOptions.value },
   { type: 'divider', key: 'd2' },
-  // 只剩一个分组时「从本组移除」就是删除，不重复列出（见 isOnlyGroup 注释）
   ...(isOnlyGroup.value
     ? []
     : [{ label: '从本组移除', key: 'remove', icon: iconRemove }]),
@@ -330,22 +435,14 @@ function toggleMembership(groupId: number, checked: boolean) {
     ? [...current, groupId]
     : current.filter((id) => id !== groupId);
   if (next.length === 0) {
-    // 后端也会拒绝空集合，但这里先给出可执行的解释，而不是把原始报错甩给用户
     message.warning('至少要属于一个分组。如果确实不需要了，请用「删除自选」。');
     return;
   }
   void watchlist.setWatchGroups(item.id, next);
 }
 
-/**
- * 右键菜单里的「删除自选」不可逆，先过一道确认框。
- *
- * 确认框里要说明它会从哪些分组里消失 —— 多归属下用户往往正看着某一个分组，
- * 「删除自选」删的是股票池里的整条记录，不只是当前分组里的那一行。
- */
 const pendingDelete = ref<WatchItem | null>(null);
 
-/** 待删自选当前所属的分组，确认框用它说明会从哪些分组里消失。 */
 const pendingGroups = computed(() =>
   pendingDelete.value ? watchlist.groupsOf(pendingDelete.value.id) : [],
 );
@@ -353,7 +450,10 @@ const pendingGroups = computed(() =>
 async function confirmDelete() {
   const item = pendingDelete.value;
   pendingDelete.value = null;
-  if (item) await watchlist.removeStock(item.code, item.market);
+  if (item) {
+    if (selectedRow.value?.id === item.id) selectedRow.value = null;
+    await watchlist.removeStock(item.code, item.market);
+  }
 }
 
 async function handleCtxSelect(key: string) {
@@ -373,7 +473,7 @@ async function handleCtxSelect(key: string) {
     case 'up': await watchlist.moveUp(item.id); break;
     case 'down': await watchlist.moveDown(item.id); break;
     case 'remove':
-      // 这一项只在「还有别的分组」时出现（见 isOnlyGroup），只是移除归属
+      if (selectedRow.value?.id === item.id) selectedRow.value = null;
       await watchlist.removeFromActiveGroup(item.id);
       break;
     case 'delete':
@@ -384,70 +484,99 @@ async function handleCtxSelect(key: string) {
 
 const emptyGroupName = computed(() => watchlist.groupName(watchlist.activeGroupId));
 
-defineExpose({ clearSelection: () => { selectedRow.value = null; } });
+defineExpose({
+  clearSelection: () => { selectedRow.value = null; },
+  selectStock,
+});
 </script>
 
 <template>
-  <div class="watchlist-container">
-    <div class="watchlist-header">
-      <GroupTabs />
-      <div class="header-actions">
-        <button
-          class="import-btn"
-          @click="showImportDialog = true"
-          aria-label="导入自选"
-        >
-          <Upload :size="14" aria-hidden="true" />
-          导入自选
-        </button>
-        <button class="add-btn" @click="showAddDialog = true" aria-label="添加自选股票">
-          <Plus :size="14" aria-hidden="true" />
-          添加自选
-        </button>
+  <div
+    ref="workspaceRef"
+    class="watchlist-workspace"
+    :style="{ '--detail-drawer-width': `${drawerWidth}px` }"
+  >
+    <div class="watchlist-container">
+      <div class="watchlist-header">
+        <GroupTabs />
+        <div class="header-actions">
+          <button
+            class="import-btn"
+            @click="showImportDialog = true"
+            aria-label="导入自选"
+          >
+            <Upload :size="13" aria-hidden="true" />
+            导入自选
+          </button>
+          <button class="add-btn" @click="showAddDialog = true" aria-label="添加自选股票">
+            <Plus :size="13" aria-hidden="true" />
+            添加自选
+          </button>
+        </div>
       </div>
-    </div>
 
-    <div v-if="watchlist.error" class="error-state" role="alert">
-      <p class="error-text">{{ watchlist.error }}</p>
-      <NButton size="tiny" @click="watchlist.fetchWatchlist()">重试</NButton>
-    </div>
-    <div v-else-if="watchlist.visibleItems.length === 0" class="empty-state">
-      <Inbox class="empty-icon" :size="32" aria-hidden="true" />
-      <!-- 区分「整个自选是空的」与「只是这个分组空」：后者用户会以为数据丢了 -->
-      <template v-if="watchlist.items.length === 0">
-        <p class="empty-text">暂无自选股票</p>
-        <p class="empty-hint">点击「添加自选」搜索并添加股票</p>
-      </template>
-      <template v-else>
-        <p class="empty-text">「{{ emptyGroupName }}」分组下暂无自选</p>
-        <p class="empty-hint">切换到其它分组，或点上方「添加自选」加入本组</p>
-      </template>
-    </div>
+      <div v-if="watchlist.error" class="error-state" role="alert">
+        <p class="error-text">{{ watchlist.error }}</p>
+        <NButton size="tiny" @click="watchlist.fetchWatchlist()">重试</NButton>
+      </div>
+      <div v-else-if="watchlist.visibleItems.length === 0" class="empty-state">
+        <Inbox class="empty-icon" :size="32" aria-hidden="true" />
+        <template v-if="watchlist.items.length === 0">
+          <p class="empty-text">暂无自选股票</p>
+          <p class="empty-hint">点击「添加自选」或按 Ctrl+K 搜索并添加股票</p>
+        </template>
+        <template v-else>
+          <p class="empty-text">「{{ emptyGroupName }}」分组下暂无自选</p>
+          <p class="empty-hint">切换到其它分组，或点上方「添加自选」加入本组</p>
+        </template>
+      </div>
 
-    <NDataTable
-      v-else
-      :columns="columns"
-      :data="watchlist.visibleItems"
-      :bordered="false"
-      :single-line="true"
-      size="small"
-      :row-props="(row: WatchItem) => ({
-        style: `height: 36px; cursor: pointer; ${selectedRow?.id === row.id ? 'background: var(--color-bg-elevated, rgba(255,255,255,0.04))' : ''}`,
-        onContextmenu: (e: MouseEvent) => handleContextMenu(e, row),
-        onClick: () => {
-          if (selectedRow?.id === row.id) {
-            selectedRow = null;
-          } else {
-            indexDetailCoord?.clearIndexDetail();
-            // 详情面板要占竖向空间,先把同样吃高度的市场概览收起(已折叠时是 no-op)
-            market.setExpanded(false);
-            selectedRow = row;
+      <NDataTable
+        v-else
+        :columns="columns"
+        :data="watchlist.visibleItems"
+        :bordered="false"
+        :single-line="true"
+        :scroll-x="tableScrollX"
+        size="small"
+        :row-class-name="(row: WatchItem) => (selectedRow?.id === row.id ? 'watchlist-row-selected' : '')"
+        :row-props="(row: WatchItem) => ({
+          style: 'height: 38px; cursor: pointer;',
+          onContextmenu: (e: MouseEvent) => handleContextMenu(e, row),
+          onClick: () => {
+            if (selectedRow?.id === row.id) {
+              selectedRow = null;
+            } else {
+              selectStock(row);
+            }
           }
-        }
-      })"
-      flex-height
-      class="watchlist-table"
-    />
+        })"
+        flex-height
+        class="watchlist-table"
+      />
+    </div>
+
+    <div
+      v-if="selectedRow"
+      class="split-handle"
+      :class="{ dragging: isDraggingSplit }"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="调整自选列表与个股详情宽度"
+      :aria-valuemin="drawerBounds.min"
+      :aria-valuemax="drawerBounds.max"
+      :aria-valuenow="drawerWidth"
+      tabindex="0"
+      title="拖动调整宽度，双击恢复默认"
+      @pointerdown="onSplitPointerDown"
+      @pointermove="onSplitPointerMove"
+      @pointerup="onSplitPointerUp"
+      @pointercancel="onSplitPointerUp"
+      @dblclick="resetDrawerWidth"
+      @keydown="onSplitKeydown"
+    >
+      <span class="split-line" aria-hidden="true"></span>
+    </div>
 
     <StockDetail
       v-if="selectedRow"
@@ -478,26 +607,70 @@ defineExpose({ clearSelection: () => { selectedRow.value = null; } });
 </template>
 
 <style scoped>
+/* 宽屏左右工作区：左侧自选表 + 右侧滑出详情抽屉 */
+.watchlist-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
 .watchlist-container {
   flex: 1;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
   padding: 0 var(--space-4);
 }
+
+/* 左右分屏拖拽手柄（VS Code 式 6px 隐形热区 + 居中 1px 线，悬停/拖拽亮起强调色） */
+.split-handle {
+  position: relative;
+  flex: 0 0 7px;
+  margin: 0 -3px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+.split-line {
+  width: 1px;
+  height: 100%;
+  background: var(--color-border-0);
+  transition: width var(--transition-fast), background var(--transition-fast);
+}
+.split-handle:hover .split-line,
+.split-handle:focus-visible .split-line,
+.split-handle.dragging .split-line {
+  width: 2px;
+  background: var(--color-accent);
+}
+
+@media (max-width: 1039px) {
+  .watchlist-workspace {
+    flex-direction: column;
+  }
+  .split-handle {
+    display: none;
+  }
+}
+
 .watchlist-header {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
   gap: var(--space-3);
-  /* 下留 8px：分组标签原本直接压在分隔线上，标签文字与线之间只剩标签自身
-     的内边距，视觉上"触底"。8px 也符合 4/8 间距节奏。标签的选中下划线跟着
-     标签一起上移 —— 它是标签自身的状态指示，不必贴在分隔线上。 */
   padding: var(--space-2) 0;
   flex-shrink: 0;
   border-bottom: 1px solid var(--color-border-0);
 }
-/* 导入是低频操作，做成描边按钮 —— 每个区域只留一个主按钮（添加自选） */
 .header-actions {
   display: flex;
   align-items: center;
@@ -508,7 +681,7 @@ defineExpose({ clearSelection: () => { selectedRow.value = null; } });
 .import-btn {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   padding: 0 10px;
   height: 28px;
   border: 1px solid var(--color-border-1);
@@ -534,7 +707,7 @@ defineExpose({ clearSelection: () => { selectedRow.value = null; } });
 .add-btn {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   padding: 0 12px;
   height: 28px;
   border: none;
@@ -548,12 +721,8 @@ defineExpose({ clearSelection: () => { selectedRow.value = null; } });
   flex-shrink: 0;
   transition: filter var(--transition-fast);
 }
-.add-btn:hover {
-  filter: brightness(1.15);
-}
-.add-btn:active {
-  filter: brightness(0.9);
-}
+.add-btn:hover { filter: brightness(1.15); }
+.add-btn:active { filter: brightness(0.9); }
 
 .empty-state {
   flex: 1;
@@ -584,41 +753,80 @@ defineExpose({ clearSelection: () => { selectedRow.value = null; } });
 
 :deep(.watchlist-table) {
   flex: 1;
-  /* 详情面板有固定高度，表格必须能缩到 0 而不是撑住 min-content，否则二者合力
-     再次超出容器（详情底部被裁）。overflow:hidden 防止极短窗口下被压到 0 时
-     表头（sticky 层）溢出到详情标题上方。 */
   min-height: 0;
   overflow: hidden;
   margin-top: var(--space-1);
 }
-/* P&L color classes (used via render functions) */
-:deep(.pct-col) { font-weight: 500; }
+
+/* 选中行：清晰强调色底 + 左侧 3px 竖条锚点 */
+:deep(.watchlist-row-selected td) {
+  background: var(--color-accent-dim) !important;
+}
+:deep(.watchlist-row-selected td:first-child) {
+  box-shadow: inset 3px 0 0 var(--color-accent);
+}
+
+/* 金融数值列统一等宽与语义配色 */
+:deep(.pct-col) {
+  font-family: var(--font-mono);
+  font-weight: var(--font-weight-semibold);
+}
 :deep(.pct-col.up) { color: var(--color-up); }
 :deep(.pct-col.down) { color: var(--color-down); }
+
+:deep(.pct-pill) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 68px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.2;
+}
+:deep(.pct-pill.up) {
+  background: var(--color-up-bg);
+  color: var(--color-up);
+}
+:deep(.pct-pill.down) {
+  background: var(--color-down-bg);
+  color: var(--color-down);
+}
+
+:deep(.num-muted) {
+  font-family: var(--font-mono);
+  color: var(--color-text-secondary);
+}
+:deep(.num-na) {
+  font-family: var(--font-mono);
+  color: var(--color-text-tertiary);
+}
+
 :deep(.quote-change-cell) {
   display: inline-flex;
   flex-direction: column;
   align-items: flex-end;
   justify-content: center;
-  height: 30px;
-  gap: 1px;
+  gap: 2px;
   line-height: 1;
 }
 :deep(.quote-session-label) {
   font-size: 9px;
+  font-family: var(--font-mono);
   color: var(--color-text-tertiary);
   white-space: nowrap;
-  height: 10px;
   line-height: 10px;
 }
 :deep(.quote-session-label.phase-pre),
 :deep(.quote-session-label.phase-post),
-:deep(.quote-session-label.phase-overnight) { color: var(--color-info, #4da3ff); }
-:deep(.quote-session-label.is-empty) { visibility: hidden; }
-/* 列渲染内容由 NDataTable 挂载，scoped 样式需用 :deep() 才能生效 */
+:deep(.quote-session-label.phase-overnight) { color: var(--color-accent); }
+
 :deep(.code-text) {
   font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
   white-space: nowrap;
 }
 :deep(.name-cell) {
@@ -628,6 +836,7 @@ defineExpose({ clearSelection: () => { selectedRow.value = null; } });
   min-width: 0;
 }
 :deep(.name-text) {
+  font-weight: var(--font-weight-medium);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

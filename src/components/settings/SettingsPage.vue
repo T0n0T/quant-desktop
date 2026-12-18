@@ -24,6 +24,8 @@ import {
   Settings,
   Star,
 } from '@lucide/vue';
+import { handleTitlebarDoubleClick } from '@/composables/useWindowChrome';
+import WindowControls from '@/components/layout/WindowControls.vue';
 
 const emit = defineEmits<{ (e: 'close'): void }>();
 
@@ -49,12 +51,20 @@ const activeSection = computed(
 
 <template>
   <div class="settings-page">
-    <header class="settings-header">
-      <button class="back-btn" type="button" @click="emit('close')">
-        <ChevronLeft :size="14" aria-hidden="true" />
-        返回
-      </button>
-      <h1>设置</h1>
+    <header
+      class="settings-header"
+      data-tauri-drag-region
+      @dblclick="handleTitlebarDoubleClick"
+    >
+      <div class="settings-header-left" data-tauri-drag-region>
+        <button class="back-btn" type="button" @click="emit('close')">
+          <ChevronLeft :size="14" aria-hidden="true" />
+          返回
+        </button>
+        <h1 data-tauri-drag-region>设置</h1>
+      </div>
+      <div class="settings-drag-spacer" data-tauri-drag-region></div>
+      <WindowControls />
     </header>
 
     <nav class="section-tabs" aria-label="设置分区">
@@ -92,12 +102,22 @@ const activeSection = computed(
 .settings-header {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
   height: var(--header-height);
-  padding: 0 var(--space-4);
+  padding: 0 0 0 12px;
   flex-shrink: 0;
   background: var(--color-surface-1);
   border-bottom: 1px solid var(--color-border-0);
+  user-select: none;
+}
+.settings-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 100%;
+}
+.settings-drag-spacer {
+  flex: 1;
+  height: 100%;
 }
 /* 「返回」是正文级控件，不是辅助说明：11px 会把它压成脚注大小，和旁边
    14px 的标题差出两档，看起来像两个不相干的元素。统一到 13px 正文，

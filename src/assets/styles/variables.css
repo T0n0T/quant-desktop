@@ -104,8 +104,8 @@
   --transition-normal: 200ms ease;
 
   /* ── Layout Tokens ── */
-  --header-height: 40px;
-  --index-bar-height: 84px;
+  --header-height: 38px;
+  --index-bar-height: 80px;
 
   /* ── Z-Index Scale ── */
   --z-base: 0;

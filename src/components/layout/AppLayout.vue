@@ -4,17 +4,19 @@ import IndexBar from '@/components/index/IndexBar.vue';
 import MarketOverviewPanel from '@/components/market/MarketOverviewPanel.vue';
 import WatchlistTable from '@/components/watchlist/WatchlistTable.vue';
 import StatusBar from './StatusBar.vue';
-import { defineAsyncComponent, onMounted, onUnmounted, provide, ref } from 'vue';
+import QuickSearchDialog from './QuickSearchDialog.vue';
+import WindowResizeHandles from './WindowResizeHandles.vue';
+import { useWindowChrome } from '@/composables/useWindowChrome';
+import { defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, ref } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useSettingsStore } from '@/stores/settings';
+import { useWatchlistStore } from '@/stores/watchlist';
+import type { WatchItem } from '@/types';
 import { CircleAlert, RefreshCw, TriangleAlert } from '@lucide/vue';
 import { prefetchWhenIdle } from '@/utils/prefetch';
 import { CLEAR_INDEX_DETAIL_KEY } from '@/utils/keys';
 import SettingsFallback from '@/components/settings/SettingsFallback.vue';
 
-// 设置页低频、体量大（NModal/NSelect/NSwitch 等只有它用），不进首屏。
-// 空闲预取后，托盘「设置」或状态栏入口点开时一般已经就绪。
-// 它替换掉整块看盘界面，所以加载中/失败都必须有可见占位，不能白屏。
 const loadSettingsPage = () => import('@/components/settings/SettingsPage.vue');
 const SettingsPage = defineAsyncComponent({
   loader: loadSettingsPage,
@@ -23,24 +25,21 @@ const SettingsPage = defineAsyncComponent({
   delay: 150,
   timeout: 15000,
   onError(_error, retry, fail, attempts) {
-    // chunk 加载偶发失败时先自动重试两次，仍失败才落到错误占位
     if (attempts <= 2) retry();
     else fail();
   },
 });
 
 const settings = useSettingsStore();
+const watchlist = useWatchlistStore();
+const { isMaximized } = useWindowChrome();
 
 /**
- * 设置页用 v-if 而不是 v-show 覆盖看盘界面。
- *
- * 两个后果都是想要的：
- * - 设置期间看盘界面的轮询全部停掉（MarketOverviewPanel 卸载即 stopRefresh），
- *   改配置时不会有行情刷新在背后抢 IPC；
- * - 返回看盘时自选表重建，`defaultSortOrder` 这类只在挂载时生效的初值会按新
- *   设置重新应用 —— 否则改完默认排序得重启应用才看得到效果。
+ * 设置页用 v-if 而不是 v-show 覆盖看盘界面（停轮询 + 返回时重建自选表以重用默认排序）。
  */
 const showSettings = ref(false);
+const showQuickSearch = ref(false);
+const watchlistTableRef = ref<InstanceType<typeof WatchlistTable> | null>(null);
 
 const clearIndexDetailFn = ref<(() => void) | null>(null);
 const clearStockDetailFn = ref<(() => void) | null>(null);
@@ -52,16 +51,36 @@ provide(CLEAR_INDEX_DETAIL_KEY, {
   clearStockDetail: () => { clearStockDetailFn.value?.(); },
 });
 
-/**
- * 托盘的「设置」菜单项：主窗口可能是隐藏的，由 Rust 侧先恢复窗口再发这个
- * 事件。webview 是常驻的(隐藏不等于卸载)，所以这里的监听从挂载起就能收到。
- */
+function handleGlobalKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    if (showSettings.value) return;
+    e.preventDefault();
+    showQuickSearch.value = !showQuickSearch.value;
+  }
+}
+
+async function handleQuickSelectStock(item: WatchItem) {
+  clearIndexDetailFn.value?.();
+  // 若目标标的未在当前分组，自动切到它所在的第一个分组
+  const inCurrentGroup = watchlist.visibleItems.some((i) => i.id === item.id);
+  if (!inCurrentGroup) {
+    const groups = watchlist.groupsOf(item.id);
+    if (groups.length > 0) {
+      watchlist.activeGroupId = groups[0].id;
+    }
+  }
+  await nextTick();
+  watchlistTableRef.value?.selectStock(item);
+}
+
 let unlistenOpenSettings: UnlistenFn | null = null;
 
 onMounted(async () => {
   prefetchWhenIdle(loadSettingsPage);
+  window.addEventListener('keydown', handleGlobalKeydown);
   try {
     unlistenOpenSettings = await listen('open-settings', () => {
+      showQuickSearch.value = false;
       showSettings.value = true;
     });
   } catch (e) {
@@ -70,6 +89,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', handleGlobalKeydown);
   if (unlistenOpenSettings) unlistenOpenSettings();
 });
 
@@ -87,7 +107,8 @@ defineEmits<{
 </script>
 
 <template>
-  <div class="app-layout">
+  <div class="app-layout" :class="{ 'is-maximized': isMaximized }">
+    <WindowResizeHandles v-if="!isMaximized" />
     <!-- Global init error banner -->
     <div v-if="initError" class="error-banner" role="alert">
       <div class="error-banner-content">
@@ -120,14 +141,24 @@ defineEmits<{
     <SettingsPage v-if="showSettings" @close="showSettings = false" />
 
     <template v-else>
-      <TopBar />
+      <TopBar
+        :settings-open="showSettings"
+        @open-search="showQuickSearch = true"
+        @open-settings="showSettings = true"
+      />
       <IndexBar />
       <MarketOverviewPanel v-if="settings.marketOverviewVisible" />
       <main class="main-content">
-        <WatchlistTable />
+        <WatchlistTable ref="watchlistTableRef" />
       </main>
     </template>
-    <StatusBar :settings-open="showSettings" @open-settings="showSettings = true" />
+    <StatusBar />
+
+    <QuickSearchDialog
+      v-if="!showSettings"
+      v-model:show="showQuickSearch"
+      @select-stock="handleQuickSelectStock"
+    />
   </div>
 </template>
 
@@ -137,10 +168,17 @@ defineEmits<{
   flex-direction: column;
   height: 100vh;
   background: var(--color-surface-0);
+  /* 无边框窗口在常规态补 1px 外轮廓，与桌面背景清晰分层（最大化时去掉以贴边） */
+  border: 1px solid var(--color-border-1);
+  overflow: hidden;
+}
+.app-layout.is-maximized {
+  border: none;
 }
 
 .main-content {
   flex: 1;
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;

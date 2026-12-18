@@ -1,12 +1,17 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, watch, computed } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
-import type { Depth, Level } from '@/types';
+import type { Depth } from '@/types';
 import { getPricePrecision, formatVolume } from '@/utils/format';
+import { computeOrderBook, formatWeibi } from '@/utils/depth';
 
 const props = defineProps<{
   code: string;
   market: string;
+  /** 最新价（用于居中分割条展示） */
+  currentPrice?: number | null;
+  /** 当日涨跌方向（决定居中最新价语义色） */
+  isUp?: boolean;
 }>();
 
 const depth = ref<Depth | null>(null);
@@ -20,8 +25,6 @@ async function fetchDepth(showLoading = false) {
   try {
     depth.value = await invoke<Depth>('get_depth', { code: props.code, market: props.market });
   } catch (e) {
-    // 不在前端重复记日志：get_depth 失败在后端已按 5 分钟节流记过 warn，
-    // 这里每 3s 轮询一次，跟着记只会把同一句话刷满日志文件。
     error.value = String(e);
   } finally {
     if (showLoading) loading.value = false;
@@ -52,80 +55,94 @@ watch(() => [props.code, props.market], () => {
   startAutoRefresh();
 });
 
-const levels = computed(() => {
-  const rawBids = depth.value ? [...depth.value.bids] : [];
-  const rawAsks = depth.value ? [...depth.value.asks] : [];
+const book = computed(() => computeOrderBook(depth.value));
+const weibiText = computed(() => formatWeibi(book.value.weibi));
+const weibiClass = computed(() => {
+  const w = book.value.weibi;
+  if (w === null || w === 0) return '';
+  return w > 0 ? 'up' : 'down';
+});
 
-  // Sort: bids high→low, asks low→high
-  rawBids.sort((a, b) => b.price - a.price);
-  rawAsks.sort((a, b) => a.price - b.price);
-
-  const bids: (Level | null)[] = Array.from({ length: 5 }, (_, i) => rawBids[i] ?? null);
-  const asks: (Level | null)[] = Array.from({ length: 5 }, (_, i) => rawAsks[i] ?? null);
-
-  // Max volume across all levels for bar scaling
-  const allVols = [...bids, ...asks]
-    .filter((l): l is Level => l !== null)
-    .map(l => l.volume);
-  const maxVol = Math.max(...allVols, 1);
-
-  return { bids, asks, maxVol };
+const centerPriceText = computed(() => {
+  if (props.currentPrice == null || !Number.isFinite(props.currentPrice)) return '--';
+  return props.currentPrice.toFixed(getPricePrecision(props.currentPrice));
 });
 
 function barWidth(vol: number, max: number): string {
-  return `${Math.max((vol / max) * 100, 2)}%`;
+  return `${Math.max((vol / max) * 100, 3).toFixed(1)}%`;
 }
 </script>
 
 <template>
   <div class="depth-panel">
-    <div class="depth-title">五档盘口</div>
+    <div class="depth-header">
+      <span class="depth-title">五档盘口</span>
+      <span class="depth-weibi tabular-nums" :class="weibiClass" title="委比 = (委买手数 - 委卖手数) / (委买手数 + 委卖手数)">
+        <span class="weibi-label">委比</span>
+        {{ weibiText }}
+      </span>
+    </div>
 
-    <div v-if="loading" class="depth-placeholder">加载中...</div>
+    <div v-if="loading" class="depth-placeholder">加载盘口...</div>
     <div v-else-if="error" class="depth-placeholder error">{{ error }}</div>
 
-    <div v-else class="depth-body">
-      <!-- Bids (buy side) -->
-      <div class="depth-side bids">
-        <div class="depth-side-header">
-          <span>买价</span>
-          <span>买量</span>
-        </div>
+    <!-- 经典竖排盘口阶梯：卖5→卖1 / 现价与委比条 / 买1→买5 -->
+    <div v-else class="depth-ladder">
+      <div class="depth-group asks">
         <div
-          v-for="(level, i) in levels.bids"
-          :key="'b' + i"
-          class="depth-row bid-row"
+          v-for="slot in book.asks"
+          :key="slot.label"
+          class="depth-row"
         >
-          <span class="depth-bar-wrap">
-            <span
-              class="depth-bar bid-bar"
-              :style="{ width: level ? barWidth(level.volume, levels.maxVol) : '0' }"
-            ></span>
+          <span
+            v-if="slot.level"
+            class="depth-bar ask-bar"
+            :style="{ width: barWidth(slot.level.volume, book.maxVol) }"
+            aria-hidden="true"
+          ></span>
+          <span class="depth-slot-label">{{ slot.label }}</span>
+          <span class="depth-price ask-price tabular-nums">
+            {{ slot.level ? slot.level.price.toFixed(getPricePrecision(slot.level.price)) : '--' }}
           </span>
-          <span class="depth-price bid-price">{{ level ? level.price.toFixed(getPricePrecision(level.price)) : '--' }}</span>
-          <span class="depth-vol">{{ level ? formatVolume(level.volume) : '--' }}</span>
+          <span class="depth-vol tabular-nums">
+            {{ slot.level ? formatVolume(slot.level.volume) : '--' }}
+          </span>
         </div>
       </div>
 
-      <!-- Asks (sell side) -->
-      <div class="depth-side asks">
-        <div class="depth-side-header">
-          <span>卖价</span>
-          <span>卖量</span>
-        </div>
+      <div class="depth-mid">
+        <span class="depth-mid-price tabular-nums" :class="isUp === undefined ? '' : isUp ? 'up' : 'down'">
+          {{ centerPriceText }}
+        </span>
         <div
-          v-for="(level, i) in levels.asks"
-          :key="'a' + i"
-          class="depth-row ask-row"
+          class="weibi-track"
+          role="img"
+          :aria-label="`委买占比 ${book.bidRatio.toFixed(0)}%`"
         >
-          <span class="depth-bar-wrap">
-            <span
-              class="depth-bar ask-bar"
-              :style="{ width: level ? barWidth(level.volume, levels.maxVol) : '0' }"
-            ></span>
+          <span class="weibi-bid" :style="{ width: `${book.bidRatio.toFixed(1)}%` }"></span>
+          <span class="weibi-ask" :style="{ width: `${(100 - book.bidRatio).toFixed(1)}%` }"></span>
+        </div>
+      </div>
+
+      <div class="depth-group bids">
+        <div
+          v-for="slot in book.bids"
+          :key="slot.label"
+          class="depth-row"
+        >
+          <span
+            v-if="slot.level"
+            class="depth-bar bid-bar"
+            :style="{ width: barWidth(slot.level.volume, book.maxVol) }"
+            aria-hidden="true"
+          ></span>
+          <span class="depth-slot-label">{{ slot.label }}</span>
+          <span class="depth-price bid-price tabular-nums">
+            {{ slot.level ? slot.level.price.toFixed(getPricePrecision(slot.level.price)) : '--' }}
           </span>
-          <span class="depth-price ask-price">{{ level ? level.price.toFixed(getPricePrecision(level.price)) : '--' }}</span>
-          <span class="depth-vol">{{ level ? formatVolume(level.volume) : '--' }}</span>
+          <span class="depth-vol tabular-nums">
+            {{ slot.level ? formatVolume(slot.level.volume) : '--' }}
+          </span>
         </div>
       </div>
     </div>
@@ -134,25 +151,45 @@ function barWidth(vol: number, max: number): string {
 
 <style scoped>
 .depth-panel {
-  flex: 1;
   display: flex;
   flex-direction: column;
-  min-width: 280px;
-  padding: 10px var(--space-3);
-  background: var(--color-surface-2);
+  padding: 8px 10px;
+  background: var(--color-surface-0);
   border: 1px solid var(--color-border-0);
   border-radius: var(--radius-md);
+  flex-shrink: 0;
+}
+
+.depth-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 5px;
 }
 
 .depth-title {
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
   font-weight: var(--font-weight-semibold);
-  margin-bottom: var(--space-2);
-  color: var(--color-text-primary);
+  color: var(--color-text-secondary);
+}
+
+.depth-weibi {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-secondary);
+}
+.weibi-label {
+  font-family: var(--font-sans);
+  font-weight: var(--font-weight-normal);
+  color: var(--color-text-tertiary);
 }
 
 .depth-placeholder {
-  flex: 1;
+  height: 180px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -161,89 +198,105 @@ function barWidth(vol: number, max: number): string {
 }
 .depth-placeholder.error { color: var(--color-error); }
 
-.depth-body {
-  flex: 1;
+.depth-ladder {
   display: flex;
-  gap: var(--space-4);
-  align-content: flex-start;
+  flex-direction: column;
+  gap: 2px;
 }
 
-.depth-side {
-  flex: 1;
-  min-width: 0;
-}
-
-.depth-side-header {
+.depth-group {
   display: flex;
-  justify-content: space-between;
-  font-size: var(--text-xs);
-  color: var(--color-text-tertiary);
-  padding: 2px 0 4px;
-  border-bottom: 1px solid var(--color-border-0);
-  margin-bottom: 2px;
+  flex-direction: column;
+  gap: 1px;
 }
 
 .depth-row {
   position: relative;
-  display: flex;
+  display: grid;
+  grid-template-columns: 30px 1fr auto;
   align-items: center;
-  justify-content: space-between;
-  height: 22px;
-  padding: 0 4px;
+  height: 18px;
+  padding: 0 5px;
   font-size: var(--text-xs);
   font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  border-radius: 2px;
+  border-radius: 3px;
+  overflow: hidden;
 }
 
-.depth-bar-wrap {
-  position: absolute;
-  left: 0;
-  top: 0;
-  height: 100%;
-  width: 100%;
-  z-index: 0;
-}
 .depth-bar {
   position: absolute;
   right: 0;
-  top: 2px;
-  bottom: 2px;
+  top: 1px;
+  bottom: 1px;
   border-radius: 2px;
-  opacity: 0.12;
+  opacity: 0.16;
+  pointer-events: none;
   transition: width var(--transition-fast);
 }
 .bid-bar { background: var(--color-up); }
 .ask-bar { background: var(--color-down); }
 
+.depth-slot-label {
+  position: relative;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+}
 .depth-price {
   position: relative;
-  z-index: 1;
-  font-weight: var(--font-weight-medium);
+  font-weight: var(--font-weight-semibold);
 }
 .depth-vol {
   position: relative;
-  z-index: 1;
+  text-align: right;
   color: var(--color-text-secondary);
 }
 
-.bid-price { color: var(--color-up); }
-.ask-price { color: var(--color-down); }
+.bid-price, .up { color: var(--color-up); }
+.ask-price, .down { color: var(--color-down); }
 
-/* 矮视口（1080p @150% 全屏）压缩行高，让五档盘口与右侧图表同屏 */
+.depth-mid {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 5px;
+  margin: 2px 0;
+  border-top: 1px dashed var(--color-border-1);
+  border-bottom: 1px dashed var(--color-border-1);
+}
+.depth-mid-price {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-bold);
+  color: var(--color-text-primary);
+}
+.weibi-track {
+  display: flex;
+  width: 96px;
+  height: 5px;
+  border-radius: var(--radius-full);
+  overflow: hidden;
+  background: var(--color-surface-2);
+}
+.weibi-bid {
+  background: var(--color-up);
+  transition: width var(--transition-fast);
+}
+.weibi-ask {
+  background: var(--color-down);
+  transition: width var(--transition-fast);
+}
+
 @media (max-height: 820px) {
   .depth-panel {
-    padding: 8px 12px;
-  }
-  .depth-title {
-    margin-bottom: 4px;
-  }
-  .depth-side-header {
-    padding: 1px 0 3px;
-    margin-bottom: 1px;
+    padding: 6px 8px;
   }
   .depth-row {
-    height: 20px;
+    height: 16px;
+  }
+  .depth-mid {
+    padding: 2px 5px;
   }
 }
 </style>

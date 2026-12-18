@@ -18,10 +18,16 @@ const turnoverText = computed(() => formatAmount(market.overview?.turnover));
 /** 较昨日同期的增量：后端拿不到（盘前 / 休市 / 接口异常）时是 null，整块隐藏 */
 const turnoverDelta = computed(() => market.overview?.turnover_delta ?? null);
 const turnoverDeltaText = computed(() => formatTurnoverDelta(turnoverDelta.value));
+const turnoverTooltip = computed(() => {
+  if (turnoverDelta.value === null) return `两市成交额：${turnoverText.value}`;
+  return `两市成交额：${turnoverText.value}（较昨日同期 ${turnoverDeltaText.value}）`;
+});
+
 const up = computed(() => market.overview?.up ?? 0);
 const down = computed(() => market.overview?.down ?? 0);
 const flat = computed(() => market.overview?.flat ?? 0);
 const breadthAvailable = computed(() => up.value + down.value + flat.value > 0);
+const breadthTooltip = computed(() => `上涨 ${up.value} 家 · 平盘 ${flat.value} 家 · 下跌 ${down.value} 家`);
 
 const regime = computed(() => market.overview?.regime ?? null);
 const envTone = computed(() => (regime.value ? envScoreTone(regime.value.state_5) : 'neutral'));
@@ -56,8 +62,7 @@ function pctText(pct: number) {
   return `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`;
 }
 
-/** 背景色条宽度:涨跌幅绝对值相对 10%(主板涨停)归一化,封顶 100%。
- *  下限 3% —— 微涨(如 +0.05%)时若按比例只有几 px,会被误读成渲染瑕疵。 */
+/** 背景色条宽度:涨跌幅绝对值相对 10%(主板涨停)归一化,封顶 100%。 */
 function barWidth(pct: number) {
   const capped = Math.min(Math.abs(pct) / 10, 1);
   return `${Math.max(capped * 100, 3).toFixed(1)}%`;
@@ -72,8 +77,6 @@ function openDetail() {
 }
 
 onMounted(() => {
-  // 无论展开与否都要轮询:折叠时标题栏的成交额/涨跌家数与环境/情绪胶囊依赖它。
-  // startRefresh 内部会先立即拉一次,再按后端 market_clock 的时段间隔排期。
   void market.startRefresh();
 });
 
@@ -84,82 +87,89 @@ onUnmounted(() => {
 
 <template>
   <section class="market-overview" aria-label="市场概览">
-    <!-- 收起态/标题栏 —— 点击胶囊直达市场环境详情弹层，点击其余区域展开/收起板块榜 -->
+    <!-- 统一宏观指标带：左侧纯折叠标题，右侧三组同构指标（成交额 / 涨跌比 / 环境情绪） -->
     <div class="overview-header" @click="toggleExpand">
-      <div class="header-left">
-        <button
-          class="header-title"
-          type="button"
-          :aria-expanded="market.expanded"
-          @click.stop="toggleExpand"
+      <button
+        class="header-title"
+        type="button"
+        :aria-expanded="market.expanded"
+        @click.stop="toggleExpand"
+      >
+        <ChevronDown
+          class="chevron"
+          :class="{ 'chevron-expanded': market.expanded }"
+          :size="12"
+          aria-hidden="true"
+        />
+        <span>市场概览</span>
+      </button>
+
+      <div class="metrics-strip">
+        <!-- 指标 1：成交额 -->
+        <div class="metric-unit" :title="turnoverTooltip">
+          <span class="metric-label">成交额</span>
+          <span class="metric-value tabular-nums">{{ turnoverText }}</span>
+          <span
+            v-if="turnoverDelta !== null"
+            class="metric-badge tabular-nums"
+            :class="{ 'is-up': turnoverDelta > 0, 'is-down': turnoverDelta < 0 }"
+          >{{ turnoverDeltaText }}</span>
+        </div>
+
+        <span class="metric-sep" aria-hidden="true"></span>
+
+        <!-- 指标 2：涨跌比 -->
+        <div
+          v-if="breadthAvailable"
+          class="metric-unit"
+          :title="breadthTooltip"
         >
-          <ChevronDown
-            class="chevron"
-            :class="{ 'chevron-expanded': market.expanded }"
-            :size="10"
-            aria-hidden="true"
-          />
-          市场概览
-        </button>
-
-        <button
-          v-if="regime"
-          class="regime-chip"
-          type="button"
-          aria-label="查看市场环境与情绪详情"
-          title="点击查看市场环境与情绪详情"
-          @click.stop="openDetail"
-        >
-          <span class="chip-part" :class="`tone-${envTone}`">
-            <span class="chip-dot" aria-hidden="true"></span>
-            <span class="chip-k">环境</span>
-            <span class="chip-v tabular-nums">{{ Math.round(regime.total_score) }}</span>
-            <span class="chip-s">{{ regime.state_label }}</span>
-          </span>
-          <template v-if="regime.sentiment_label">
-            <span class="chip-sep" aria-hidden="true"></span>
-            <span class="chip-part" :class="`tone-${phaseTone}`">
-              <span class="chip-k">情绪</span>
-              <span class="chip-s">{{ regime.sentiment_label }}</span>
-            </span>
-          </template>
-          <ChevronRight class="chip-arrow" :size="12" aria-hidden="true" />
-        </button>
-      </div>
-
-      <span class="header-right">
-        <span class="turnover">
-          <span class="turnover-label">两市成交额</span>
-          <span class="turnover-value tabular-nums">{{ turnoverText }}</span>
-          <!-- 较昨日同一时点：正=放量、负=缩量。颜色取涨跌令牌（--color-up /
-               --color-down），于是跟着「红涨绿跌 / 红跌绿涨」设置自动翻转 -->
-          <span v-if="turnoverDelta !== null" class="turnover-delta">
-            <span class="turnover-delta-label">较昨同期</span>
-            <span
-              class="turnover-delta-value tabular-nums"
-              :class="{ 'is-up': turnoverDelta > 0, 'is-down': turnoverDelta < 0 }"
-            >{{ turnoverDeltaText }}</span>
-          </span>
-        </span>
-
-        <span v-if="breadthAvailable" class="breadth">
-          <span class="breadth-counts tabular-nums">
-            <span class="up">涨 {{ up }}</span>
-            <span class="flat">平 {{ flat }}</span>
-            <span class="down">跌 {{ down }}</span>
+          <span class="metric-label">涨跌比</span>
+          <span class="metric-value metric-ratio tabular-nums">
+            <span class="up">{{ up }}</span>
+            <span class="metric-slash">/</span>
+            <span class="down">{{ down }}</span>
           </span>
           <span
             class="breadth-bar"
             role="img"
-            :aria-label="`上涨${up}家，下跌${down}家，平盘${flat}家`"
+            :aria-label="breadthTooltip"
           >
             <span class="bar-up" :style="{ flex: up }"></span>
             <span class="bar-flat" :style="{ flex: flat }"></span>
             <span class="bar-down" :style="{ flex: down }"></span>
           </span>
-        </span>
-        <span v-else class="breadth-missing tabular-nums">--</span>
-      </span>
+        </div>
+        <div v-else class="metric-unit">
+          <span class="metric-label">涨跌比</span>
+          <span class="metric-missing tabular-nums">--</span>
+        </div>
+
+        <!-- 指标 3：环境情绪（与前两项完全统一的「标签 + 主值 + 语义辅标」结构，点击下钻六维详情） -->
+        <template v-if="regime">
+          <span class="metric-sep" aria-hidden="true"></span>
+          <button
+            type="button"
+            class="metric-unit metric-action"
+            aria-label="查看市场环境与情绪详情"
+            title="点击查看六维市场环境与短线情绪周期详情"
+            @click.stop="openDetail"
+          >
+            <span class="metric-label">环境情绪</span>
+            <span class="metric-value metric-env" :class="`tone-${envTone}`">
+              <span class="env-dot" aria-hidden="true"></span>
+              <span class="tabular-nums">{{ Math.round(regime.total_score) }}</span>
+              <span class="env-state">{{ regime.state_label }}</span>
+            </span>
+            <span
+              v-if="regime.sentiment_label"
+              class="metric-phase"
+              :class="`tone-${phaseTone}`"
+            >· {{ regime.sentiment_label }}</span>
+            <ChevronRight class="metric-arrow" :size="12" aria-hidden="true" />
+          </button>
+        </template>
+      </div>
     </div>
 
     <!-- 展开态 body -->
@@ -212,7 +222,6 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <!-- 命令整体失败时错误落地展示;部分字段失败由后端降级,不会走到这里 -->
       <p v-if="market.error" class="sector-error">{{ market.error }}</p>
       <div v-else class="sector-columns">
         <div class="sector-column">
@@ -284,10 +293,10 @@ onUnmounted(() => {
 .market-overview {
   flex-shrink: 0;
   border-bottom: 1px solid var(--color-border-0);
-  background: var(--color-surface-0);
+  background: var(--color-surface-1);
 }
 
-/* ── 标题栏 ── */
+/* ── 统一宏观指标标题栏 ── */
 .overview-header {
   display: flex;
   align-items: center;
@@ -295,7 +304,8 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: var(--space-2) var(--space-4);
   width: 100%;
-  padding: var(--space-2) var(--space-4);
+  min-height: 36px;
+  padding: 5px var(--space-4);
   cursor: pointer;
   font-family: var(--font-sans);
   color: var(--color-text-primary);
@@ -305,18 +315,10 @@ onUnmounted(() => {
   background: var(--color-bg-elevated);
 }
 
-.header-left {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-3);
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
 .header-title {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 6px;
   padding: 0;
   border: none;
   background: none;
@@ -333,7 +335,6 @@ onUnmounted(() => {
   border-radius: var(--radius-sm);
 }
 
-/* 折叠 ▶ / 展开 ▼ —— 常见展开指示方向 */
 .chevron {
   color: var(--color-text-tertiary);
   transition: transform var(--transition-fast);
@@ -343,66 +344,136 @@ onUnmounted(() => {
   transform: rotate(0deg);
 }
 
-/* 统一市场状态复合胶囊：环境分 + 情绪阶段共用一枚按钮，直观对应同一个详情弹层 */
-.regime-chip {
+/* ── 三组同构宏观指标单元（成交额 | 涨跌比 | 环境情绪） ── */
+.metrics-strip {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 2px 8px 2px 9px;
-  border: 1px solid var(--color-border-1);
-  border-radius: var(--radius-full);
-  background: var(--color-surface-1);
-  cursor: pointer;
-  font-family: var(--font-sans);
-  font-size: var(--text-xs);
-  line-height: 1.4;
-  white-space: nowrap;
-  transition: background var(--transition-fast), border-color var(--transition-fast);
-}
-.regime-chip:hover {
-  background: var(--color-surface-2);
-  border-color: color-mix(in srgb, var(--color-accent) 55%, var(--color-border-1));
-}
-.regime-chip:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
 }
 
-.chip-part {
+.metric-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  line-height: 1.2;
+}
+
+.metric-label {
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-normal);
+  color: var(--color-text-tertiary);
+}
+
+.metric-value {
+  font-family: var(--font-mono);
+  font-size: var(--text-base);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-primary);
+}
+
+.metric-badge {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-2);
+  color: var(--color-text-secondary);
+}
+.metric-badge.is-up {
+  background: var(--color-up-bg);
+  color: var(--color-up);
+}
+.metric-badge.is-down {
+  background: var(--color-down-bg);
+  color: var(--color-down);
+}
+
+.metric-ratio {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+}
+.metric-slash {
+  color: var(--color-text-tertiary);
+  font-weight: var(--font-weight-normal);
+  font-size: var(--text-xs);
+}
+
+.breadth-bar {
+  display: flex;
+  width: 84px;
+  height: 5px;
+  border-radius: var(--radius-full);
+  overflow: hidden;
+  background: var(--color-surface-2);
+}
+.bar-up { background: var(--color-up); }
+.bar-flat { background: var(--color-text-tertiary); opacity: 0.45; }
+.bar-down { background: var(--color-down); }
+
+.metric-missing {
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+}
+
+.metric-sep {
+  width: 1px;
+  height: 13px;
+  background: var(--color-border-1);
+  flex-shrink: 0;
+}
+
+/* 环境情绪单元：保持与前两项完全一致的字号与基线，仅增加轻微可点击态 + 右箭头 */
+.metric-action {
+  padding: 2px 6px 2px 7px;
+  margin: -2px -6px -2px -2px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+.metric-action:hover {
+  background: var(--color-surface-2);
+  border-color: var(--color-border-1);
+}
+.metric-action:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.metric-env {
   display: inline-flex;
   align-items: center;
   gap: 4px;
 }
-.chip-dot {
+.env-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: currentColor;
   flex-shrink: 0;
 }
-.chip-k {
-  color: var(--color-text-tertiary);
-  font-weight: var(--font-weight-normal);
-}
-.chip-v {
-  font-family: var(--font-mono);
-  font-weight: var(--font-weight-bold);
-}
-.chip-s {
+.env-state {
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
   font-weight: var(--font-weight-semibold);
 }
-.chip-sep {
-  width: 1px;
-  height: 11px;
-  background: var(--color-border-1);
-  flex-shrink: 0;
+.metric-phase {
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
 }
-.chip-arrow {
+.metric-arrow {
   color: var(--color-text-tertiary);
   margin-left: -2px;
   transition: color var(--transition-fast), transform var(--transition-fast);
 }
-.regime-chip:hover .chip-arrow {
+.metric-action:hover .metric-arrow {
   color: var(--color-accent);
   transform: translateX(1px);
 }
@@ -413,90 +484,16 @@ onUnmounted(() => {
 .tone-info { color: var(--color-accent); }
 .tone-neutral { color: var(--color-text-secondary); }
 
-.header-right {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-5);
-  flex-shrink: 0;
-  flex-wrap: wrap;
-}
-
-/* 成交额 —— 视觉重心 */
-.turnover {
-  display: inline-flex;
-  align-items: baseline;
-  gap: var(--space-2);
-}
-.turnover-label {
-  font-size: var(--text-xs);
-  color: var(--color-text-tertiary);
-}
-.turnover-value {
-  font-size: var(--text-md);
-  font-weight: var(--font-weight-semibold);
-  color: var(--color-text-primary);
-}
-
-/* 较昨日同期 —— 与成交额同排但降一级：主数字仍是成交额本身。 */
-.turnover-delta {
-  display: inline-flex;
-  align-items: baseline;
-  gap: var(--space-1);
-  font-size: var(--text-xs);
-  white-space: nowrap;
-}
-.turnover-delta-label {
-  color: var(--color-text-tertiary);
-}
-.turnover-delta-value {
-  color: var(--color-text-secondary);
-}
-.turnover-delta-value.is-up {
-  color: var(--color-up);
-}
-.turnover-delta-value.is-down {
-  color: var(--color-down);
-}
-
-/* 涨跌分布条 */
-.breadth {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-3);
-}
-.breadth-counts {
-  display: inline-flex;
-  gap: var(--space-2);
-  font-size: var(--text-xs);
-  white-space: nowrap;
-}
-.breadth-bar {
-  display: flex;
-  width: 150px;
-  height: 6px;
-  border-radius: var(--radius-full);
-  overflow: hidden;
-  background: var(--color-surface-2);
-}
-.bar-up { background: var(--color-up); }
-.bar-flat { background: var(--color-text-tertiary); }
-.bar-down { background: var(--color-down); }
-
-.breadth-missing {
-  font-size: var(--text-xs);
-  color: var(--color-text-tertiary);
-}
-
 .up { color: var(--color-up); }
 .down { color: var(--color-down); }
-.flat { color: var(--color-text-tertiary); }
 
 /* ── 展开体 ── */
 .overview-body {
-  padding: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-4) var(--space-3);
+  background: var(--color-surface-0);
+  border-top: 1px solid var(--color-border-0);
 }
 
-/* 展开态顶部摘要条 */
 .regime-strip {
   display: flex;
   align-items: center;
@@ -587,7 +584,6 @@ onUnmounted(() => {
   outline-offset: 2px;
 }
 
-/* 分段控件 —— 与股票详情里的周期切换(ChartSwitcher)保持同一套样式 */
 .direction-toggle {
   display: flex;
   gap: 2px;
@@ -625,23 +621,21 @@ onUnmounted(() => {
 }
 
 .sector-column-title {
-  margin: 0 0 var(--space-3);
+  margin: 0 0 var(--space-2);
   font-size: var(--text-xs);
   font-weight: var(--font-weight-medium);
   color: var(--color-text-secondary);
 }
 
-/* 行间距 > 行内 padding,标题间距 > 行间距 —— 三级留白让分组关系自明 */
 .sector-list {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: 6px;
   list-style: none;
   margin: 0;
   padding: 0;
 }
 
-/* 行 —— grid 定宽列:序号 / 名称 / 涨跌幅 / 领涨股 */
 .sector-row {
   position: relative;
   display: grid;
@@ -652,7 +646,6 @@ onUnmounted(() => {
   border-radius: var(--radius-md);
 }
 
-/* 涨幅背景色条:渐变实色 → 透明,宽度随涨幅强度,不遮挡文字 */
 .sector-bar {
   position: absolute;
   left: 0;
@@ -674,7 +667,6 @@ onUnmounted(() => {
   font-size: var(--text-xs);
   color: var(--color-text-tertiary);
 }
-/* 前三名加重,榜单扫读时的视觉锚点 */
 .rank-top {
   color: var(--color-text-secondary);
   font-weight: var(--font-weight-medium);
@@ -700,7 +692,6 @@ onUnmounted(() => {
 }
 .pct-up { background: var(--color-up-bg); color: var(--color-up); }
 .pct-down { background: var(--color-down-bg); color: var(--color-down); }
-/* 持平:中性底 + 次要文字色,不参与红绿语义 */
 .pct-flat { background: var(--color-surface-2); color: var(--color-text-secondary); }
 .sector-leader {
   position: relative;
@@ -715,18 +706,14 @@ onUnmounted(() => {
   color: var(--color-text-tertiary);
 }
 
-.sector-empty {
+.sector-empty,
+.sector-error {
   margin: 0;
   padding: var(--space-2) 0;
   font-size: var(--text-xs);
   color: var(--color-text-tertiary);
 }
-
-/* 拉取失败 —— 用次要色而非红/绿:A股语境里红绿有涨跌含义,不该挪作错误提示 */
 .sector-error {
-  margin: 0;
-  padding: var(--space-2) 0;
-  font-size: var(--text-xs);
   color: var(--color-text-secondary);
 }
 </style>

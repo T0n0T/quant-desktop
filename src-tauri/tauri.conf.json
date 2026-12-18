@@ -16,9 +16,12 @@
         "title": "QuantDesktop - 免费实时A股看盘",
         "width": 1388,
         "height": 1009,
+        "minWidth": 760,
+        "minHeight": 540,
         "visible": false,
         "center": true,
-        "decorations": true,
+        "decorations": false,
+        "shadow": true,
         "resizable": true,
         "dragDropEnabled": false
       },

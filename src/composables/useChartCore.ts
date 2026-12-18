@@ -33,6 +33,30 @@ export function useChartCore(options: {
   const loading = ref(false);
   const error = ref('');
   const currentPeriod = ref<PeriodType>('minute');
+  let resizeObserver: ResizeObserver | null = null;
+  let resizeRaf = 0;
+
+  function stopResizeObserver() {
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    if (resizeRaf) {
+      cancelAnimationFrame(resizeRaf);
+      resizeRaf = 0;
+    }
+  }
+
+  function observeChartResize(el: HTMLElement) {
+    stopResizeObserver();
+    if (typeof ResizeObserver === 'undefined') return;
+    resizeObserver = new ResizeObserver(() => {
+      if (!chart.value || resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        chart.value?.resize();
+      });
+    });
+    resizeObserver.observe(el);
+  }
 
   // ---- 主题颜色 ----
 
@@ -283,6 +307,7 @@ export function useChartCore(options: {
         error.value = '图表初始化失败';
         return false;
       }
+      observeChartResize(options.chartRef.value);
     }
 
     if (!chart.value) return false;
@@ -296,6 +321,7 @@ export function useChartCore(options: {
   }
 
   function disposeChart() {
+    stopResizeObserver();
     if (chart.value) {
       dispose(chart.value);
       chart.value = null;

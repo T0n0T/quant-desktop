@@ -7,6 +7,9 @@
  * 失败态给一个整窗重载入口：chunk 加载失败通常意味着资源/环境异常，重启窗口
  * 是最直接且一定能退出的恢复路径。
  */
+import { handleTitlebarDoubleClick } from '@/composables/useWindowChrome';
+import WindowControls from '@/components/layout/WindowControls.vue';
+
 defineProps<{ error?: Error | null }>();
 
 function reload() {
@@ -15,17 +18,54 @@ function reload() {
 </script>
 
 <template>
-  <div class="settings-fallback" role="status" aria-live="polite">
-    <template v-if="error">
-      <p class="fallback-title fallback-title--error">设置页加载失败</p>
-      <p class="fallback-detail">{{ error.message || String(error) }}</p>
-      <button class="btn" @click="reload">重新加载</button>
-    </template>
-    <p v-else class="fallback-title">加载设置...</p>
+  <div class="settings-fallback-shell">
+    <header
+      class="fallback-header"
+      data-tauri-drag-region
+      @dblclick="handleTitlebarDoubleClick"
+    >
+      <span class="fallback-header-title" data-tauri-drag-region>设置</span>
+      <div class="fallback-spacer" data-tauri-drag-region></div>
+      <WindowControls />
+    </header>
+    <div class="settings-fallback" role="status" aria-live="polite">
+      <template v-if="error">
+        <p class="fallback-title fallback-title--error">设置页加载失败</p>
+        <p class="fallback-detail">{{ error.message || String(error) }}</p>
+        <button class="btn" @click="reload">重新加载</button>
+      </template>
+      <p v-else class="fallback-title">加载设置...</p>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.settings-fallback-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-surface-0);
+}
+.fallback-header {
+  display: flex;
+  align-items: center;
+  height: var(--header-height);
+  padding: 0 0 0 12px;
+  background: var(--color-surface-1);
+  border-bottom: 1px solid var(--color-border-0);
+  flex-shrink: 0;
+  user-select: none;
+}
+.fallback-header-title {
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-primary);
+}
+.fallback-spacer {
+  flex: 1;
+  height: 100%;
+}
 .settings-fallback {
   flex: 1;
   min-height: 0;
@@ -35,7 +75,6 @@ function reload() {
   justify-content: center;
   gap: var(--space-2);
   padding: var(--space-6);
-  background: var(--color-surface-0);
 }
 
 .fallback-title {

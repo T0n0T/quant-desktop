@@ -111,9 +111,9 @@ defineExpose({
 .index-bar {
   display: flex;
   flex-wrap: nowrap;
-  justify-content: center;
-  gap: var(--space-3);
-  padding: var(--space-2) var(--space-4);
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 8px var(--space-4);
   background: var(--color-surface-0);
   overflow-x: auto;
 }

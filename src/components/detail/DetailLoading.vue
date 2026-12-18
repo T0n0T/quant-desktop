@@ -2,9 +2,8 @@
 /**
  * 详情面板懒加载时的占位。
  *
- * 高度与真实面板一致（StockDetail 用 clamp(240px, 52vh, 560px)、IndexDetail 用
- * min(560px, 100vh - 160px)），否则异步 chunk 到位前后自选表会先撑开再缩回去，
- * 出现一次明显的跳动。
+ * 尺寸与真实面板保持一致（宽屏右侧抽屉 / 窄屏底部分栏 / 指数浮层），
+ * 避免异步 chunk 到位前后布局跳动。
  */
 defineProps<{ variant: 'stock' | 'index' }>();
 </script>
@@ -25,7 +24,6 @@ defineProps<{ variant: 'stock' | 'index' }>();
   display: flex;
   align-items: center;
   justify-content: center;
-  border-top: 1px solid var(--color-border, rgba(255,255,255,0.08));
   background: var(--color-surface-1);
   padding: 12px 16px;
 }
@@ -35,10 +33,20 @@ defineProps<{ variant: 'stock' | 'index' }>();
   color: var(--color-text-tertiary);
 }
 
-/* 与 StockDetail 的高度/占位方式一致：夹在自选表下面的普通流内元素 */
+/* 与 StockDetail 一致：宽屏右侧抽屉，宽度跟随 --detail-drawer-width */
 .detail-loading--stock {
-  flex: 0 1 auto;
-  height: clamp(240px, 52vh, 560px);
+  flex: 0 0 var(--detail-drawer-width, 520px);
+  height: 100%;
+}
+
+@media (max-width: 1039px) {
+  .detail-loading--stock {
+    flex: 0 1 auto;
+    width: 100%;
+    height: clamp(260px, 52vh, 520px);
+    border-left: none;
+    border-top: 1px solid var(--color-border-0);
+  }
 }
 
 /* 与 IndexDetail 一致：挂在指数条下方的绝对定位浮层 */
@@ -48,13 +56,8 @@ defineProps<{ variant: 'stock' | 'index' }>();
   left: 0;
   right: 0;
   z-index: 10;
+  border-top: 1px solid var(--color-border-0);
   height: min(560px, calc(100vh - 160px));
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-}
-
-@media (max-height: 820px) {
-  .detail-loading {
-    padding: 8px 16px 10px;
-  }
+  box-shadow: var(--shadow-md);
 }
 </style>
