@@ -112,7 +112,102 @@ pub struct SectorItem {
     pub laggard_pct: Option<f64>,
 }
 
-/// 市场概览聚合数据(总成交额 + 涨跌家数 + 板块排名)
+/// 近 6 日涨停梯队单日节点（用于情绪周期柱状图）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DailyLimitPoint {
+    /// 交易日 `YYYY-MM-DD`
+    pub trade_date: String,
+    /// 涨停家数
+    pub limit_up_count: u32,
+    /// 当日最高连板高度
+    pub max_board: u32,
+}
+
+/// 市场环境与情绪的原始事实指标（用于详情弹层展示与解释）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MarketRegimeFacts {
+    pub total_count: u32,
+    pub up_count: u32,
+    pub down_count: u32,
+    /// 上涨占比（0.0–1.0）
+    pub up_ratio: Option<f64>,
+    /// 平均涨跌幅（%），由涨跌分桶近似
+    pub avg_pct_chg: Option<f64>,
+    /// 中位涨跌幅（%），由涨跌分桶线性插值近似
+    pub median_pct_chg: Option<f64>,
+    /// 涨超 3% 占比（0–100）
+    pub strong_up_pct: Option<f64>,
+    /// 跌超 3% 占比（0–100）
+    pub strong_down_pct: Option<f64>,
+    /// 站上 MA20 占比（0–100），当前无全市场个股 MA20 数据源时为 None（按 50 中性计）
+    pub above_ma20_pct: Option<f64>,
+    pub limit_up_count: u32,
+    pub limit_down_count: u32,
+    pub broken_limit_count: u32,
+    /// 封板率（0.0–1.0）= 涨停 / (涨停 + 炸板)
+    pub seal_rate: Option<f64>,
+    pub max_board: u32,
+    /// 晋级率（0.0–1.0）= 昨日涨停今日仍涨停 / 昨日涨停（昨日池 >= 10 才计算）
+    pub promo_rate: Option<f64>,
+    /// 昨日涨停池有效家数（用于解释晋级率分子分母）
+    pub prev_limit_up_count: Option<u32>,
+    /// 昨日涨停今日成功晋级家数
+    pub promoted_count: Option<u32>,
+    /// 昨日涨停溢价（%）：昨日涨停股今日实时平均涨跌幅
+    pub prev_limit_up_premium: Option<f64>,
+    /// 沪深300 中周期趋势原始分（约 -9.0 ~ +9.5）
+    pub csi300_index_score: Option<f64>,
+    /// 国证2000 中周期趋势原始分（约 -9.0 ~ +9.5）
+    pub cn2000_index_score: Option<f64>,
+}
+
+/// 统一市场环境分（0–100）与短线情绪四阶段（严格对齐 stock-select，附带量能/接力两个参考维）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MarketRegime {
+    /// 交易日 `YYYY-MM-DD`
+    pub trade_date: String,
+    /// 快照时间（北京时间 `HH:mm`）
+    pub updated_at: String,
+    /// 是否盘中快照（休市时段为 false）
+    pub is_intraday: bool,
+
+    // ── 市场环境分（严格四维加权：盈利35% + 投机25% + 韧性20% + 趋势20%） ──
+    pub total_score: f64,
+    pub profit_score: f64,
+    pub speculation_score: f64,
+    pub resilience_score: f64,
+    pub trend_score: f64,
+    /// 五档状态：`strong` / `lean_strong` / `range` / `lean_weak` / `weak`
+    pub state_5: String,
+    /// 五档中文标签：偏强 / 偏暖 / 震荡 / 偏谨慎 / 偏弱
+    pub state_label: String,
+    /// 兼容三档：`strong` / `neutral` / `weak`
+    pub compat_env: String,
+
+    // ── 六维雷达附加两个参考维（不参与 total_score 加权） ──
+    /// 今日 / 昨日同时点成交额比值（盘前/休市/缺失为 None）
+    pub volume_ratio: Option<f64>,
+    /// 量能参考分（0–100，缺失为 50）
+    pub volume_score: f64,
+    /// 接力质量参考分（0–100，晋级率与昨涨停溢价等权线性映射，缺失为 50）
+    pub relay_score: f64,
+
+    // ── 短线情绪周期（stock-select 四阶段：launch/diffuse/climax/ebb） ──
+    pub sentiment_phase: Option<String>,
+    pub sentiment_label: Option<String>,
+    pub can_trade: bool,
+    pub weak_vetoed: bool,
+    pub prev_cold: bool,
+    pub breadth_note: String,
+    pub limit_up_ma5: Option<f64>,
+    pub above_ma5: Option<bool>,
+    pub board_chg: Option<i32>,
+    pub trailing_limits: Vec<DailyLimitPoint>,
+
+    pub facts: MarketRegimeFacts,
+}
+
+/// 市场概览聚合数据(总成交额 + 涨跌家数 + 板块排名 + 环境与情绪)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketOverview {
     /// 沪深两市总成交额(元),来自 cache 指数 turnover 相加
@@ -130,6 +225,9 @@ pub struct MarketOverview {
     pub industry: Vec<SectorItem>,
     /// 概念板块排名(按涨/跌方向排序后的前 N)
     pub concept: Vec<SectorItem>,
+    /// 市场环境分与情绪周期（核心广度与池均不可用时为 None；部分子源失败时按中性分降级）
+    #[serde(default)]
+    pub regime: Option<MarketRegime>,
 }
 
 // ── Structured Error Type ──

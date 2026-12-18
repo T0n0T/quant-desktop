@@ -3,6 +3,7 @@ pub mod db;
 pub mod datasource;
 pub mod cache;
 pub mod commands;
+pub mod market_regime;
 /// Linux 启动后端（Wayland → XWayland），见模块内说明。
 #[cfg(target_os = "linux")]
 mod linux_backend;

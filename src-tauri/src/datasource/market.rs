@@ -1,9 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use chrono::{FixedOffset, Timelike, Utc};
+use chrono::{Datelike, Duration, FixedOffset, NaiveDate, Timelike, Utc, Weekday};
 use encoding_rs::GBK;
-use crate::domain::{SectorItem, AppError};
+use crate::domain::{AppError, SectorItem};
+use crate::market_regime::{
+    BreadthBucketStats, DailyLimitStats, DailyMarketFacts, MarketBreadth, MarketRegimeInputs,
+    compute_promo_rate, latest_index_score, summarize_fenbu_buckets,
+};
 use super::headers;
 
 /// 市场概览聚合客户端 —— 专门负责「全市场聚合数据」,与报价数据源(腾讯/新浪)解耦。
@@ -26,6 +30,64 @@ pub struct MarketOverviewClient {
     /// 前一交易日的分时曲线。它是**静态**的(昨天不会变),每天只值得拉一次;
     /// 当日那条每次轮询都要新值,走 `MINUTE_QUERY` 的小响应。
     prev_day: Mutex<Option<Arc<PrevDayCurves>>>,
+    /// 市场环境与情绪周期的按日缓存底座（前5日涨停梯队、昨日涨停池代码、
+    /// 沪深300 / 国证2000 历史日K）。按 `trade_date` 失效，每天只拉一次。
+    regime_baseline: Mutex<Option<Arc<RegimeDailyBaseline>>>,
+}
+
+/// 成交额较昨日同期对比结果：增量（元）与量比（今日 / 昨日同期）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnoverComparison {
+    pub delta: f64,
+    pub ratio: Option<f64>,
+}
+
+/// 东财涨跌分布完整快照（交易日 + 分桶统计）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarketBreadthSnapshot {
+    pub trade_date: Option<NaiveDate>,
+    pub stats: BreadthBucketStats,
+}
+
+/// 涨停池里的单只股票（6 位代码 + 腾讯带交易所前缀代码）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolStock {
+    pub code: String,
+    pub tencent_code: String,
+}
+
+/// 单个交易日的涨停池摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitUpPool {
+    pub trade_date: NaiveDate,
+    pub total_count: usize,
+    pub max_board: u32,
+    pub stocks: Vec<PoolStock>,
+}
+
+/// 按交易日缓存的环境/情绪历史底座（不随盘中轮询变化）。
+struct RegimeDailyBaseline {
+    for_trade_date: NaiveDate,
+    prev5_limits: Vec<DailyLimitStats>,
+    prev_day_limit_stocks: Vec<PoolStock>,
+    csi300_history: Vec<(NaiveDate, f64)>,
+    cn2000_history: Vec<(NaiveDate, f64)>,
+}
+
+/// 腾讯极简 `s_` 实时报价片段（用于沪深300/国证2000 盘中价与昨日涨停溢价）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CompactQuote {
+    price: f64,
+    change_pct: f64,
+}
+
+/// 后端拉取完的市场环境原始包，供命令层叠入历史广度与成交额量比后计算最终结论。
+#[derive(Debug, Clone)]
+pub struct RegimeFetchBundle {
+    pub trade_date: NaiveDate,
+    pub facts: DailyMarketFacts,
+    pub limit_data_available: bool,
+    pub trailing_limit_stats: Vec<DailyLimitStats>,
 }
 
 /// 新浪指数接口(GBK) —— 成交额用
@@ -40,9 +102,16 @@ const EASTMONEY_PUSH2DELAY: &str = "https://push2delay.eastmoney.com";
 const TENCENT_MINUTE_QUERY: &str = "http://ifzq.gtimg.cn/appstock/app/minute/query?code=";
 /// 腾讯五日分时(~50KB):`data.<code>.data = [{date, data: [...]}, ...]`
 const TENCENT_DAY_QUERY: &str = "http://ifzq.gtimg.cn/appstock/app/day/query?code=";
+/// 腾讯日 K 接口（120 根，供沪深300 / 国证2000 中周期趋势评分）
+const TENCENT_DAILY_KLINE_URL: &str = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=";
+/// 腾讯极简 `s_` 批量行情接口（单批 60 只 ~3KB）
+const TENCENT_COMPACT_QUOTE_URL: &str = "http://qt.gtimg.cn/q=";
 
 /// 两市成交额口径的两个指数 —— 与 `SINA_INDEX_URL` 一致,增量和上面那个数才可比。
 const TURNOVER_CODES: [&str; 2] = ["sh000001", "sz399106"];
+/// 市场环境趋势维度双指数：沪深300 + 国证2000（对齐 stock-select market_regime）
+const REGIME_CSI300_CODE: &str = "sh000300";
+const REGIME_CN2000_CODE: &str = "sz399303";
 
 /// getTopicZDFenBu 的 ut token
 const BREADTH_UT: &str = "7eea3edcaed734bea9cbfc24409ed989";
@@ -80,6 +149,7 @@ impl MarketOverviewClient {
     pub fn new() -> Self {
         Self {
             prev_day: Mutex::new(None),
+            regime_baseline: Mutex::new(None),
         }
     }
 
@@ -107,7 +177,7 @@ impl MarketOverviewClient {
         Ok(parse_sina_turnover(&body))
     }
 
-    /// 两市成交额较**上一交易日同一时点**的增量(元):正数=放量,负数=缩量。
+    /// 两市成交额较**上一交易日同一时点**的对比（增量 + 量比）。
     ///
     /// 为什么两边都取腾讯分时、而不是拿上面那个新浪成交额直接减:
     /// 「增量」是个差值,两边必须同源同时刻才成立 —— 混用两家口径,差值里就混进了
@@ -115,7 +185,7 @@ impl MarketOverviewClient {
     ///
     /// 盘前、非交易日、接口异常一律返回 `None`(面板据此隐藏这块),不返回 0 ——
     /// 0 会被读成「与昨日持平」。
-    pub async fn fetch_turnover_delta(&self) -> Option<f64> {
+    pub async fn fetch_turnover_comparison(&self) -> Option<TurnoverComparison> {
         let now = beijing_now();
         let today = now.format("%Y%m%d").to_string();
         let hhmm = now.hour() * 100 + now.minute();
@@ -139,7 +209,15 @@ impl MarketOverviewClient {
         let today_total =
             cumulative_at(&sh_today, hhmm)? + cumulative_at(&sz_today, hhmm)?;
         let prev_total = cumulative_at(&prev.sh, hhmm)? + cumulative_at(&prev.sz, hhmm)?;
-        Some(today_total - prev_total)
+        let ratio = (prev_total > 0.0).then(|| today_total / prev_total);
+        Some(TurnoverComparison {
+            delta: today_total - prev_total,
+            ratio,
+        })
+    }
+
+    pub async fn fetch_turnover_delta(&self) -> Option<f64> {
+        self.fetch_turnover_comparison().await.map(|c| c.delta)
     }
 
     /// 当日分时曲线。接口在盘前/休市时给的是**上一交易日**的整天数据 ——
@@ -201,8 +279,8 @@ impl MarketOverviewClient {
             .ok()
     }
 
-    /// 涨跌家数(全市场)。返回 (上涨, 下跌, 平盘)。
-    pub async fn fetch_market_breadth(&self) -> Result<(u32, u32, u32), AppError> {
+    /// 涨跌家数与完整分桶快照（全市场）。一次请求同时服务概览涨跌条与市场环境分。
+    pub async fn fetch_market_breadth_snapshot(&self) -> Result<MarketBreadthSnapshot, AppError> {
         let url = format!("{}/getTopicZDFenBu?ut={}&dpt=wz.ztzt", EASTMONEY_PUSH2EX, BREADTH_UT);
         let resp = headers::with_browser_headers(
             super::shared_client().get(&url),
@@ -223,8 +301,366 @@ impl MarketOverviewClient {
 
         // JSON 合法但结构不符(缺 data.fenbu / 非数组)要当错误向上抛:
         // 兜成 (0,0,0) 会让命令层的降级告警永远不触发,UI 静默显示 -- 且日志无痕。
-        parse_breadth(&body)
+        parse_breadth_snapshot(&body)
             .ok_or_else(|| AppError::parse("eastmoney", "涨跌家数响应缺少 data.fenbu"))
+    }
+
+    /// 涨跌家数(全市场)。返回 (上涨, 下跌, 平盘)。
+    pub async fn fetch_market_breadth(&self) -> Result<(u32, u32, u32), AppError> {
+        let snap = self.fetch_market_breadth_snapshot().await?;
+        Ok((snap.stats.up, snap.stats.down, snap.stats.flat))
+    }
+
+    /// 拉取市场环境分与情绪周期所需的池数据、历史梯队、双指数日 K 及昨日涨停实时溢价。
+    /// 任一子源失败均独立降级；仅当核心广度、涨停池与指数均拿不到时返回 `None`。
+    pub async fn fetch_regime_bundle(
+        &self,
+        breadth: Option<&MarketBreadthSnapshot>,
+    ) -> Option<RegimeFetchBundle> {
+        let trade_date = breadth
+            .and_then(|b| b.trade_date)
+            .unwrap_or_else(|| beijing_now().date_naive());
+
+        let (today_zt, today_dt, today_zb, baseline) = tokio::join!(
+            self.fetch_limit_up_pool(trade_date, true),
+            self.fetch_limit_down_count(trade_date),
+            self.fetch_broken_limit_count(trade_date),
+            self.regime_daily_baseline(trade_date),
+        );
+
+        let has_any_signal = breadth.is_some()
+            || today_zt.is_some()
+            || !baseline.csi300_history.is_empty()
+            || !baseline.cn2000_history.is_empty();
+        if !has_any_signal {
+            return None;
+        }
+
+        // 单次（或分片并发）拉取沪深300、国证2000 盘中实时价 + 昨日涨停股今日涨跌幅
+        let mut batch_codes = Vec::with_capacity(2 + baseline.prev_day_limit_stocks.len());
+        batch_codes.push(REGIME_CSI300_CODE.to_string());
+        batch_codes.push(REGIME_CN2000_CODE.to_string());
+        for s in &baseline.prev_day_limit_stocks {
+            batch_codes.push(s.tencent_code.clone());
+        }
+        let compact_quotes = self.fetch_tencent_compact_quotes(&batch_codes).await;
+
+        let csi300_live = compact_quotes
+            .get(REGIME_CSI300_CODE)
+            .filter(|q| q.price > 0.0)
+            .map(|q| q.price);
+        let cn2000_live = compact_quotes
+            .get(REGIME_CN2000_CODE)
+            .filter(|q| q.price > 0.0)
+            .map(|q| q.price);
+
+        let csi300_index_score =
+            compute_index_score_with_live(&baseline.csi300_history, trade_date, csi300_live);
+        let cn2000_index_score =
+            compute_index_score_with_live(&baseline.cn2000_history, trade_date, cn2000_live);
+
+        // 昨日涨停溢价：过滤停牌（price <= 0）个股，取今日实时涨跌幅均值
+        let prev_limit_up_premium = if baseline.prev_day_limit_stocks.is_empty() {
+            None
+        } else {
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            for s in &baseline.prev_day_limit_stocks {
+                if let Some(q) = compact_quotes.get(&s.tencent_code) {
+                    if q.price > 0.0 && q.change_pct.is_finite() {
+                        sum += q.change_pct;
+                        cnt += 1;
+                    }
+                }
+            }
+            (cnt > 0).then(|| sum / cnt as f64)
+        };
+
+        let limit_data_available = today_zt.is_some();
+        let limit_up_count = today_zt.as_ref().map_or(0, |p| p.total_count);
+        let max_board = today_zt.as_ref().map_or(0, |p| p.max_board);
+        let limit_down_count = today_dt
+            .map(|c| c as usize)
+            .or_else(|| breadth.map(|b| b.stats.limit_down_bucket as usize))
+            .unwrap_or(0);
+        let broken_limit_count = today_zb.map_or(0, |c| c as usize);
+        let seal_rate = if limit_data_available && today_zb.is_some() {
+            let touches = limit_up_count + broken_limit_count;
+            (touches > 0).then(|| limit_up_count as f64 / touches as f64)
+        } else {
+            None
+        };
+
+        // 跨日晋级率：昨日涨停 6 位代码集合 ∩ 今日涨停 6 位代码集合
+        let prev_codes: BTreeSet<String> = baseline
+            .prev_day_limit_stocks
+            .iter()
+            .map(|s| s.code.clone())
+            .collect();
+        let today_codes: BTreeSet<String> = today_zt
+            .as_ref()
+            .map(|p| p.stocks.iter().map(|s| s.code.clone()).collect())
+            .unwrap_or_default();
+        let (promo_rate, promoted_count) = if limit_data_available {
+            compute_promo_rate(&prev_codes, &today_codes)
+        } else {
+            (None, None)
+        };
+        let prev_limit_up_count = (!prev_codes.is_empty()).then_some(prev_codes.len());
+
+        let mut trailing_limit_stats = baseline.prev5_limits.clone();
+        if limit_data_available {
+            trailing_limit_stats.retain(|item| item.trade_date < trade_date);
+            trailing_limit_stats.push(DailyLimitStats {
+                trade_date,
+                limit_up_count,
+                max_board,
+            });
+        }
+
+        let bstats = breadth.map(|b| &b.stats);
+        let facts = DailyMarketFacts {
+            trade_date,
+            total_count: bstats.map_or(0, |s| s.total as usize),
+            up_count: bstats.map_or(0, |s| s.up as usize),
+            down_count: bstats.map_or(0, |s| s.down as usize),
+            up_ratio: bstats.and_then(|s| s.up_ratio),
+            avg_pct_chg: bstats.and_then(|s| s.avg_pct_chg),
+            median_pct_chg: bstats.and_then(|s| s.median_pct_chg),
+            strong_up_pct: bstats.and_then(|s| s.strong_up_pct),
+            strong_down_pct: bstats.and_then(|s| s.strong_down_pct),
+            above_ma20_pct: None,
+            limit_up_count,
+            limit_down_count,
+            broken_limit_count,
+            seal_rate,
+            max_board,
+            promo_rate,
+            prev_limit_up_count,
+            promoted_count,
+            prev_limit_up_premium,
+            csi300_index_score,
+            cn2000_index_score,
+        };
+
+        Some(RegimeFetchBundle {
+            trade_date,
+            facts,
+            limit_data_available,
+            trailing_limit_stats,
+        })
+    }
+
+    async fn get_eastmoney_json(&self, url: &str, what: &str) -> Option<serde_json::Value> {
+        let resp = headers::with_browser_headers(
+            super::shared_client().get(url),
+            "https://quote.eastmoney.com/",
+        )
+        .send()
+        .await
+        .map_err(|e| log::debug!("[market] {}请求失败: {:#}", what, e))
+        .ok()?;
+
+        if !resp.status().is_success() {
+            log::debug!("[market] {} HTTP {}", what, resp.status());
+            return None;
+        }
+
+        resp.json()
+            .await
+            .map_err(|e| log::debug!("[market] {}解析失败: {}", what, e))
+            .ok()
+    }
+
+    async fn fetch_limit_up_pool(&self, date: NaiveDate, full: bool) -> Option<LimitUpPool> {
+        let d = date.format("%Y%m%d");
+        let pz = if full { 500 } else { 1 };
+        let url = format!(
+            "{}/getTopicZTPool?ut={}&dpt=wz.ztzt&Pageindex=0&pagesize={}&sort=lbc:desc&date={}",
+            EASTMONEY_PUSH2EX, BREADTH_UT, pz, d
+        );
+        let body = self.get_eastmoney_json(&url, "涨停池").await?;
+        parse_zt_pool(&body, date)
+    }
+
+    async fn fetch_limit_down_count(&self, date: NaiveDate) -> Option<u32> {
+        let d = date.format("%Y%m%d");
+        let url = format!(
+            "{}/getTopicDTPool?ut={}&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fund:asc&date={}",
+            EASTMONEY_PUSH2EX, BREADTH_UT, d
+        );
+        let body = self.get_eastmoney_json(&url, "跌停池").await?;
+        parse_pool_tc(&body)
+    }
+
+    async fn fetch_broken_limit_count(&self, date: NaiveDate) -> Option<u32> {
+        let d = date.format("%Y%m%d");
+        let url = format!(
+            "{}/getTopicZBPool?ut={}&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=zbc:desc&date={}",
+            EASTMONEY_PUSH2EX, BREADTH_UT, d
+        );
+        let body = self.get_eastmoney_json(&url, "炸板池").await?;
+        parse_pool_tc(&body)
+    }
+
+    async fn fetch_index_daily_kline(&self, code: &str) -> Vec<(NaiveDate, f64)> {
+        let url = format!("{}{},day,,,120,qfq", TENCENT_DAILY_KLINE_URL, code);
+        let Some(body) = self.get_json(&url, "指数日K").await else {
+            return Vec::new();
+        };
+        parse_tencent_index_kline(&body, code)
+    }
+
+    /// 按 `trade_date` 缓存的历史底座：前 5 个交易日涨停梯队 + 昨日涨停股完整池 + 沪深300/国证2000 日 K。
+    async fn regime_daily_baseline(&self, trade_date: NaiveDate) -> Arc<RegimeDailyBaseline> {
+        if let Some(cached) = self.regime_baseline.lock().ok().and_then(|g| g.clone()) {
+            if cached.for_trade_date == trade_date {
+                return cached;
+            }
+        }
+
+        let (csi300_history, cn2000_history, (prev5_limits, prev_day_limit_stocks)) = tokio::join!(
+            self.fetch_index_daily_kline(REGIME_CSI300_CODE),
+            self.fetch_index_daily_kline(REGIME_CN2000_CODE),
+            self.fetch_prev5_limit_history(trade_date),
+        );
+
+        let has_data = !prev5_limits.is_empty()
+            || !csi300_history.is_empty()
+            || !cn2000_history.is_empty();
+        let baseline = Arc::new(RegimeDailyBaseline {
+            for_trade_date: trade_date,
+            prev5_limits,
+            prev_day_limit_stocks,
+            csi300_history,
+            cn2000_history,
+        });
+
+        // 仅当至少拿到部分历史数据时才写入当日缓存，防止首次断网把空底座锁死一整天。
+        if has_data {
+            if let Ok(mut guard) = self.regime_baseline.lock() {
+                *guard = Some(baseline.clone());
+            }
+        }
+        baseline
+    }
+
+    /// 向前探测最近 5 个有涨停记录的交易日（自动跳过周末；遇到长假自动扩展第二批），
+    /// 并对最近一个交易日（昨日）补拉完整涨停股代码用于晋级率与溢价计算。
+    async fn fetch_prev5_limit_history(
+        &self,
+        trade_date: NaiveDate,
+    ) -> (Vec<DailyLimitStats>, Vec<PoolStock>) {
+        let candidate_weekdays = previous_weekdays(trade_date, 16);
+        let mut found: BTreeMap<NaiveDate, DailyLimitStats> = BTreeMap::new();
+
+        // 第一批探最近 6 个工作日（常规交易周 1 次 RTT 即收齐 5 日）；不足 5 日再补探长假前。
+        for chunk in [&candidate_weekdays[..6], &candidate_weekdays[6..]] {
+            if found.len() >= 5 || chunk.is_empty() {
+                break;
+            }
+            let mut set = tokio::task::JoinSet::new();
+            for &day in chunk {
+                let d_str = day.format("%Y%m%d").to_string();
+                let url = format!(
+                    "{}/getTopicZTPool?ut={}&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=lbc:desc&date={}",
+                    EASTMONEY_PUSH2EX, BREADTH_UT, d_str
+                );
+                set.spawn(async move {
+                    let resp = headers::with_browser_headers(
+                        super::shared_client().get(&url),
+                        "https://quote.eastmoney.com/",
+                    )
+                    .send()
+                    .await
+                    .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    let body: serde_json::Value = resp.json().await.ok()?;
+                    let pool = parse_zt_pool(&body, day)?;
+                    // 东财历史涨停池响应里的 `qdate` 恒为最新交易日，真正区分交易日与
+                    // 休市日的是 `tc > 0`（周末/节假日返回 tc=0、pool=[]）。
+                    (pool.total_count > 0).then_some(DailyLimitStats {
+                        trade_date: day,
+                        limit_up_count: pool.total_count,
+                        max_board: pool.max_board,
+                    })
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some(stat)) = res {
+                    found.insert(stat.trade_date, stat);
+                }
+            }
+        }
+
+        let mut prev5: Vec<DailyLimitStats> = found.into_values().collect();
+        if prev5.len() > 5 {
+            let start = prev5.len() - 5;
+            prev5 = prev5[start..].to_vec();
+        }
+
+        let prev_day_stocks = match prev5.last() {
+            Some(yesterday) => self
+                .fetch_limit_up_pool(yesterday.trade_date, true)
+                .await
+                .map(|p| p.stocks)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+
+        (prev5, prev_day_stocks)
+    }
+
+    /// 批量拉取腾讯极简 `s_` 实时报价（自动按 60 只分片并行）。
+    async fn fetch_tencent_compact_quotes(
+        &self,
+        tencent_codes: &[String],
+    ) -> HashMap<String, CompactQuote> {
+        let mut unique: Vec<String> = Vec::with_capacity(tencent_codes.len());
+        let mut seen = BTreeSet::new();
+        for c in tencent_codes {
+            if !c.is_empty() && seen.insert(c.as_str()) {
+                unique.push(c.clone());
+            }
+        }
+        if unique.is_empty() {
+            return HashMap::new();
+        }
+
+        let mut set = tokio::task::JoinSet::new();
+        for chunk in unique.chunks(60) {
+            let query = chunk
+                .iter()
+                .map(|c| format!("s_{}", c))
+                .collect::<Vec<_>>()
+                .join(",");
+            let url = format!("{}{}", TENCENT_COMPACT_QUOTE_URL, query);
+            set.spawn(async move {
+                let resp = headers::with_browser_headers(
+                    super::shared_client().get(&url),
+                    "https://gu.qq.com",
+                )
+                .send()
+                .await
+                .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let bytes = resp.bytes().await.ok()?;
+                let (body, _, _) = GBK.decode(&bytes);
+                Some(parse_tencent_compact_quotes(&body))
+            });
+        }
+
+        let mut merged = HashMap::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(part)) = res {
+                merged.extend(part);
+            }
+        }
+        merged
     }
 
     /// 板块排名(行业或概念)。`fs` 为东财筛选串(`m:90+t:2` 行业 / `m:90+t:3` 概念)。
@@ -503,30 +939,218 @@ fn pick_prev_day<'a>(days: &'a [DayCurve], today: &str) -> Option<&'a DayCurve> 
     }
 }
 
-/// 解析东财涨跌分布响应,自算涨/跌/平家数。
-/// 响应形如 `{"data":{"fenbu":[{"-1":1173},{"0":143},{"1":1364},...]}}`,
-/// 每个元素的 key 是涨跌幅区间(负=跌, 0=平, 正=涨),value 是该区间家数。
-fn parse_breadth(body: &serde_json::Value) -> Option<(u32, u32, u32)> {
-    let fenbu = body.pointer("/data/fenbu")?.as_array()?;
-    if fenbu.is_empty() {
-        return None;
+/// 组装纯计算输入 `MarketRegimeInputs`（命令层将历史广度与成交额量比合入）。
+pub fn assemble_regime_inputs(
+    bundle: RegimeFetchBundle,
+    volume_ratio: Option<f64>,
+    mut historical_breadths: BTreeMap<NaiveDate, MarketBreadth>,
+) -> MarketRegimeInputs {
+    if bundle.facts.total_count >= 50 {
+        if let Some(up_ratio) = bundle.facts.up_ratio {
+            historical_breadths.insert(
+                bundle.trade_date,
+                MarketBreadth {
+                    total_count: bundle.facts.total_count,
+                    up_count: bundle.facts.up_count,
+                    down_count: bundle.facts.down_count,
+                    up_ratio,
+                    limit_down_count: bundle.facts.limit_down_count,
+                    median_pct_chg: bundle.facts.median_pct_chg,
+                },
+            );
+        }
     }
-    let mut up = 0u32;
-    let mut down = 0u32;
-    let mut flat = 0u32;
-    for item in fenbu {
-        let Some(obj) = item.as_object() else { continue };
-        for (k, v) in obj {
-            let count = parse_count(Some(v));
-            match k.parse::<i64>() {
-                Ok(n) if n < 0 => down = down.saturating_add(count),
-                Ok(n) if n > 0 => up = up.saturating_add(count),
-                Ok(_) => flat = flat.saturating_add(count),
-                Err(_) => {}
+    MarketRegimeInputs {
+        trade_date: bundle.trade_date,
+        facts: bundle.facts,
+        limit_data_available: bundle.limit_data_available,
+        trailing_limit_stats: bundle.trailing_limit_stats,
+        breadth_by_date: historical_breadths,
+        volume_ratio,
+    }
+}
+
+/// 生成早于 `date` 的前 `count` 个工作日（自动跳过周六/周日），按时间倒序排列。
+fn previous_weekdays(date: NaiveDate, count: usize) -> Vec<NaiveDate> {
+    let mut out = Vec::with_capacity(count);
+    let mut cursor = date;
+    while out.len() < count {
+        cursor -= Duration::days(1);
+        if !matches!(cursor.weekday(), Weekday::Sat | Weekday::Sun) {
+            out.push(cursor);
+        }
+    }
+    out
+}
+
+/// 解析东财 `qdate` 字段（兼容整数 `20261218` 与字符串 `"20261218"`）。
+fn parse_yyyymmdd_value(v: Option<&serde_json::Value>) -> Option<NaiveDate> {
+    let s = match v? {
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.trim().to_string(),
+        _ => return None,
+    };
+    NaiveDate::parse_from_str(&s, "%Y%m%d").ok()
+}
+
+/// 将东财涨停池 `(c, m)` 转为腾讯行情代码。
+/// 注意北交所代码（`92xxxx` / `43xxxx` / `83xxxx` / `87xxxx` / `88xxxx`）在东财池里 `m=0`，
+/// 必须优先按号段识别为 `bj`，否则会误拼成 `sz920xxx` 拿不到报价。
+fn eastmoney_to_tencent_code(code: &str, market: i64) -> String {
+    let c = code.trim();
+    if c.starts_with("92")
+        || c.starts_with("43")
+        || c.starts_with("83")
+        || c.starts_with("87")
+        || c.starts_with("88")
+    {
+        format!("bj{}", c)
+    } else if market == 1 {
+        format!("sh{}", c)
+    } else {
+        format!("sz{}", c)
+    }
+}
+
+/// 解析东财 `getTopicZTPool` 涨停池响应。
+/// `requested_date` 始终作为该池的归属交易日：东财历史查询也会把 `data.qdate` 填成
+/// 最新交易日，不能用 `qdate` 覆盖查询日期。
+fn parse_zt_pool(body: &serde_json::Value, requested_date: NaiveDate) -> Option<LimitUpPool> {
+    let data = body.get("data")?.as_object()?;
+    let total_count = parse_count(data.get("tc")) as usize;
+
+    let mut max_board = 0u32;
+    let mut stocks = Vec::new();
+    if let Some(pool) = data.get("pool").and_then(|v| v.as_array()) {
+        for item in pool {
+            let lbc = parse_count(item.get("lbc"));
+            if lbc > max_board {
+                max_board = lbc;
+            }
+            if let Some(code) = item.get("c").and_then(|v| v.as_str()) {
+                let market = item.get("m").and_then(|v| v.as_i64()).unwrap_or(0);
+                stocks.push(PoolStock {
+                    code: code.to_string(),
+                    tencent_code: eastmoney_to_tencent_code(code, market),
+                });
             }
         }
     }
-    Some((up, down, flat))
+
+    Some(LimitUpPool {
+        trade_date: requested_date,
+        total_count,
+        max_board,
+        stocks,
+    })
+}
+
+/// 解析东财 `getTopicDTPool` / `getTopicZBPool` 的 `data.tc` 计数。
+fn parse_pool_tc(body: &serde_json::Value) -> Option<u32> {
+    let data = body.get("data")?.as_object()?;
+    Some(parse_count(data.get("tc")))
+}
+
+/// 解析腾讯 `web.ifzq.gtimg.cn` 指数日 K 响应为 `(NaiveDate, close)` 序列。
+fn parse_tencent_index_kline(body: &serde_json::Value, code: &str) -> Vec<(NaiveDate, f64)> {
+    let Some(node) = body.pointer(&format!("/data/{}", code)) else {
+        return Vec::new();
+    };
+    let Some(bars) = node
+        .get("qfqday")
+        .or_else(|| node.get("day"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    bars.iter()
+        .filter_map(|bar| {
+            let arr = bar.as_array()?;
+            if arr.len() < 3 {
+                return None;
+            }
+            let date = NaiveDate::parse_from_str(arr[0].as_str()?, "%Y-%m-%d").ok()?;
+            let close: f64 = arr[2].as_str()?.parse().ok()?;
+            (close.is_finite() && close > 0.0).then_some((date, close))
+        })
+        .collect()
+}
+
+fn compute_index_score_with_live(
+    history: &[(NaiveDate, f64)],
+    trade_date: NaiveDate,
+    live_close: Option<f64>,
+) -> Option<f64> {
+    if history.is_empty() {
+        return None;
+    }
+    let filtered: Vec<(NaiveDate, f64)> = if live_close.is_some() {
+        history
+            .iter()
+            .copied()
+            .filter(|(d, _)| *d < trade_date)
+            .collect()
+    } else {
+        history
+            .iter()
+            .copied()
+            .filter(|(d, _)| *d <= trade_date)
+            .collect()
+    };
+    latest_index_score(&filtered, trade_date, live_close)
+}
+
+/// 解析腾讯极简 `s_` 行情：`v_s_sz000586="51~汇源通信~000586~12.39~1.13~10.04~...";`
+fn parse_tencent_compact_quotes(body: &str) -> HashMap<String, CompactQuote> {
+    let mut map = HashMap::new();
+    for line in body.lines() {
+        let Some(eq) = line.find('=') else { continue };
+        let Some(code) = line[..eq].trim().strip_prefix("v_s_") else {
+            continue;
+        };
+        let Some(q_start) = line[eq + 1..].find('"') else { continue };
+        let content_start = eq + 1 + q_start + 1;
+        let Some(q_end) = line[content_start..].find('"') else { continue };
+        let fields: Vec<&str> = line[content_start..content_start + q_end].split('~').collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        let Ok(price) = fields[3].parse::<f64>() else { continue };
+        let Ok(change_pct) = fields[5].parse::<f64>() else { continue };
+        if price.is_finite() && change_pct.is_finite() {
+            map.insert(code.to_string(), CompactQuote { price, change_pct });
+        }
+    }
+    map
+}
+
+/// 解析东财涨跌分布响应，输出交易日 + 全部分桶统计。
+fn parse_breadth_snapshot(body: &serde_json::Value) -> Option<MarketBreadthSnapshot> {
+    let data = body.get("data")?.as_object()?;
+    let fenbu = data.get("fenbu")?.as_array()?;
+    if fenbu.is_empty() {
+        return None;
+    }
+    let trade_date = parse_yyyymmdd_value(data.get("qdate"));
+    let mut buckets = Vec::with_capacity(fenbu.len());
+    for item in fenbu {
+        let Some(obj) = item.as_object() else { continue };
+        for (k, v) in obj {
+            if let Ok(bucket_key) = k.parse::<i32>() {
+                buckets.push((bucket_key, parse_count(Some(v))));
+            }
+        }
+    }
+    let stats = summarize_fenbu_buckets(&buckets)?;
+    Some(MarketBreadthSnapshot { trade_date, stats })
+}
+
+/// 解析东财涨跌分布响应,自算涨/跌/平家数。
+/// 响应形如 `{"data":{"fenbu":[{"-1":1173},{"0":143},{"1":1364},...]}}`,
+/// 每个元素的 key 是涨跌幅区间(负=跌, 0=平, 正=涨),value 是该区间家数。
+#[cfg(test)]
+fn parse_breadth(body: &serde_json::Value) -> Option<(u32, u32, u32)> {
+    parse_breadth_snapshot(body).map(|s| (s.stats.up, s.stats.down, s.stats.flat))
 }
 
 /// 解析东财 `clist` 板块列表响应。
@@ -951,5 +1575,124 @@ var hq_str_sz399106="深证综指,1,2,3,4,5,0,0,57760736028,951499754726.529,0";
         assert_eq!(parse_count(Some(&serde_json::json!(1313.0))), 1313);
         assert_eq!(parse_count(Some(&serde_json::json!("x"))), 0);
         assert_eq!(parse_count(None), 0);
+    }
+
+    #[test]
+    fn maps_eastmoney_market_codes_including_bj() {
+        assert_eq!(eastmoney_to_tencent_code("600519", 1), "sh600519");
+        assert_eq!(eastmoney_to_tencent_code("000586", 0), "sz000586");
+        assert_eq!(eastmoney_to_tencent_code("300750", 0), "sz300750");
+        assert_eq!(eastmoney_to_tencent_code("920001", 0), "bj920001");
+        assert_eq!(eastmoney_to_tencent_code("831234", 0), "bj831234");
+    }
+
+    #[test]
+    fn parses_zt_pool_and_tc_responses() {
+        let requested = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        // 东财历史查询会返回最新交易日 qdate，但池子归属日应保持为请求日期
+        let body = serde_json::json!({
+            "data": {
+                "qdate": 20261218,
+                "tc": 48,
+                "pool": [
+                    { "c": "600376", "m": 1, "lbc": 4 },
+                    { "c": "920118", "m": 0, "lbc": 2 }
+                ]
+            }
+        });
+        let pool = parse_zt_pool(&body, requested).unwrap();
+        assert_eq!(pool.trade_date, requested);
+        assert_eq!(pool.total_count, 48);
+        assert_eq!(pool.max_board, 4);
+        assert_eq!(pool.stocks.len(), 2);
+        assert_eq!(pool.stocks[0].tencent_code, "sh600376");
+        assert_eq!(pool.stocks[1].tencent_code, "bj920118");
+
+        assert_eq!(parse_pool_tc(&body), Some(48));
+        assert_eq!(parse_pool_tc(&serde_json::json!({ "data": null })), None);
+    }
+
+    #[test]
+    fn parses_tencent_compact_quotes_and_index_kline() {
+        let raw = r#"v_s_sh000300="1~沪深300~000300~3984.15~-8.39~-0.21~100~200~~518~ZS~";
+v_s_sz000586="51~汇源通信~000586~12.39~1.13~10.04~435~531~~23~GP-A~";"#;
+        let quotes = parse_tencent_compact_quotes(raw);
+        assert_eq!(quotes.len(), 2);
+        assert!((quotes["sh000300"].price - 3984.15).abs() < 1e-6);
+        assert!((quotes["sz000586"].change_pct - 10.04).abs() < 1e-6);
+
+        let kline = serde_json::json!({
+            "data": {
+                "sh000300": {
+                    "day": [
+                        ["2026-12-17", "4003.41", "3992.54", "4015.23", "3987.81", "100"],
+                        ["2026-12-18", "4008.44", "3984.15", "4018.04", "3974.10", "200"]
+                    ]
+                }
+            }
+        });
+        let series = parse_tencent_index_kline(&kline, "sh000300");
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[1].0, NaiveDate::from_ymd_opt(2026, 12, 18).unwrap());
+        assert!((series[1].1 - 3984.15).abs() < 1e-6);
+    }
+
+    #[test]
+    fn previous_weekdays_skips_sat_and_sun() {
+        // 2026-12-14 是周一，前一个工作日应跳到 2026-12-11（周五）
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let days = previous_weekdays(mon, 3);
+        assert_eq!(
+            days,
+            vec![
+                NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 12, 9).unwrap(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live eastmoney/tencent endpoints"]
+    async fn live_regime_fetch_smoke() {
+        let client = MarketOverviewClient::new();
+        let breadth = client.fetch_market_breadth_snapshot().await.unwrap();
+        let cmp = client.fetch_turnover_comparison().await;
+        let bundle = client
+            .fetch_regime_bundle(Some(&breadth))
+            .await
+            .expect("live regime bundle should be available");
+        let inputs = assemble_regime_inputs(
+            bundle,
+            cmp.and_then(|c| c.ratio),
+            BTreeMap::new(),
+        );
+        let assessed = crate::market_regime::assess_daily_market_regime(&inputs);
+        let domain = crate::market_regime::to_domain_regime(&assessed, "14:00".to_string(), true);
+        println!(
+            "LIVE REGIME: date={} total={} ({}) phase={:?} ma5={:?} trailing={} csi300={:?} cn2000={:?} seal={:?} promo={:?} prem={:?} vol_ratio={:?} vol_score={} relay_score={}",
+            domain.trade_date,
+            domain.total_score,
+            domain.state_label,
+            domain.sentiment_label,
+            domain.limit_up_ma5,
+            domain.trailing_limits.len(),
+            domain.facts.csi300_index_score,
+            domain.facts.cn2000_index_score,
+            domain.facts.seal_rate,
+            domain.facts.promo_rate,
+            domain.facts.prev_limit_up_premium,
+            domain.volume_ratio,
+            domain.volume_score,
+            domain.relay_score,
+        );
+        assert!(domain.facts.total_count > 3000);
+        assert_eq!(domain.trailing_limits.len(), 6);
+        assert!(domain.sentiment_phase.is_some());
+        assert!(domain.facts.csi300_index_score.is_some());
+        assert!(domain.facts.cn2000_index_score.is_some());
+        assert!(domain.facts.seal_rate.is_some());
+        assert!(domain.facts.promo_rate.is_some());
+        assert!(domain.facts.prev_limit_up_premium.is_some());
     }
 }

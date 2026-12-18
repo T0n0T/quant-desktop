@@ -50,6 +50,82 @@ export interface SectorItem {
   laggard_pct: number | null;
 }
 
+export interface DailyLimitPoint {
+  trade_date: string;
+  limit_up_count: number;
+  max_board: number;
+}
+
+export interface MarketRegimeFacts {
+  total_count: number;
+  up_count: number;
+  down_count: number;
+  /** 上涨占比 (0.0–1.0) */
+  up_ratio: number | null;
+  /** 平均涨跌幅 (%)，由涨跌分桶近似 */
+  avg_pct_chg: number | null;
+  /** 中位涨跌幅 (%)，由涨跌分桶插值近似 */
+  median_pct_chg: number | null;
+  /** 涨超 3% 占比 (0–100) */
+  strong_up_pct: number | null;
+  /** 跌超 3% 占比 (0–100) */
+  strong_down_pct: number | null;
+  /** 站上 MA20 占比 (0–100)，缺失时后端按 50 中性计 */
+  above_ma20_pct: number | null;
+  limit_up_count: number;
+  limit_down_count: number;
+  broken_limit_count: number;
+  /** 封板率 (0.0–1.0) */
+  seal_rate: number | null;
+  max_board: number;
+  /** 跨日晋级率 (0.0–1.0)，昨日涨停池 >= 10 才计算 */
+  promo_rate: number | null;
+  prev_limit_up_count: number | null;
+  promoted_count: number | null;
+  /** 昨日涨停股今日实时平均涨跌幅 (%) */
+  prev_limit_up_premium: number | null;
+  csi300_index_score: number | null;
+  cn2000_index_score: number | null;
+}
+
+export type MarketEnvState5 = 'strong' | 'lean_strong' | 'range' | 'lean_weak' | 'weak';
+export type SentimentPhase = 'launch' | 'diffuse' | 'climax' | 'ebb';
+
+export interface MarketRegime {
+  trade_date: string;
+  updated_at: string;
+  is_intraday: boolean;
+
+  total_score: number;
+  profit_score: number;
+  speculation_score: number;
+  resilience_score: number;
+  trend_score: number;
+  state_5: MarketEnvState5;
+  state_label: string;
+  compat_env: 'strong' | 'neutral' | 'weak';
+
+  /** 今日 / 昨日同期成交额量比（盘前/休市缺失为 null） */
+  volume_ratio: number | null;
+  /** 六维雷达参考维：量能分 (0–100，不计入总分权重) */
+  volume_score: number;
+  /** 六维雷达参考维：接力质量分 (0–100，不计入总分权重) */
+  relay_score: number;
+
+  sentiment_phase: SentimentPhase | null;
+  sentiment_label: string | null;
+  can_trade: boolean;
+  weak_vetoed: boolean;
+  prev_cold: boolean;
+  breadth_note: string;
+  limit_up_ma5: number | null;
+  above_ma5: boolean | null;
+  board_chg: number | null;
+  trailing_limits: DailyLimitPoint[];
+
+  facts: MarketRegimeFacts;
+}
+
 export interface MarketOverview {
   turnover: number;
   /** 较上一交易日同一时点的成交额增量(元):正=放量,负=缩量;盘前/休市时为 null */
@@ -59,6 +135,8 @@ export interface MarketOverview {
   flat: number;
   industry: SectorItem[];
   concept: SectorItem[];
+  /** 市场环境分与短线情绪周期；核心广度与池均不可用时为 null */
+  regime: MarketRegime | null;
 }
 
 export interface WatchItem {

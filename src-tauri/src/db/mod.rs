@@ -184,6 +184,20 @@ impl Database {
                 data        TEXT NOT NULL,
                 cached_at   TEXT NOT NULL,
                 PRIMARY KEY (code, market)
+            );
+            CREATE TABLE IF NOT EXISTS market_snapshots (
+                trade_date       TEXT PRIMARY KEY,
+                total_count      INTEGER NOT NULL,
+                up_count         INTEGER NOT NULL,
+                down_count       INTEGER NOT NULL,
+                up_ratio         REAL NOT NULL,
+                limit_up_count   INTEGER NOT NULL,
+                limit_down_count INTEGER NOT NULL,
+                max_board        INTEGER NOT NULL,
+                median_pct_chg   REAL,
+                env_score        REAL,
+                sentiment_phase  TEXT,
+                updated_at       TEXT NOT NULL
             );"
         )?;
         Ok(())
@@ -1041,6 +1055,114 @@ impl Database {
         }
         Ok(quotes)
     }
+
+    // ── Market Regime Daily Snapshots ──
+    //
+    // 东财涨跌分布接口不支持按历史日期查询，所以每日落地一份广度快照，
+    // 让情绪周期的 `prev_cold`（前5日上涨占比均值/冰点）与 `breadth_launch`
+    // （前一日上涨占比 < 35%）从第二天起自动补齐。
+
+    pub fn upsert_market_snapshot(&self, snap: &MarketSnapshotRecord) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        conn.execute(
+            "INSERT INTO market_snapshots (
+                trade_date, total_count, up_count, down_count, up_ratio,
+                limit_up_count, limit_down_count, max_board,
+                median_pct_chg, env_score, sentiment_phase, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(trade_date) DO UPDATE SET
+                total_count = excluded.total_count,
+                up_count = excluded.up_count,
+                down_count = excluded.down_count,
+                up_ratio = excluded.up_ratio,
+                limit_up_count = excluded.limit_up_count,
+                limit_down_count = excluded.limit_down_count,
+                max_board = excluded.max_board,
+                median_pct_chg = excluded.median_pct_chg,
+                env_score = excluded.env_score,
+                sentiment_phase = excluded.sentiment_phase,
+                updated_at = excluded.updated_at",
+            params![
+                snap.trade_date.format("%Y-%m-%d").to_string(),
+                snap.total_count as i64,
+                snap.up_count as i64,
+                snap.down_count as i64,
+                snap.up_ratio,
+                snap.limit_up_count as i64,
+                snap.limit_down_count as i64,
+                snap.max_board as i64,
+                snap.median_pct_chg,
+                snap.env_score,
+                snap.sentiment_phase,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 读取严格早于 `before_date` 的最近 `limit` 个交易日市场广度，供情绪周期历史窗口使用。
+    pub fn get_recent_market_breadths(
+        &self,
+        before_date: chrono::NaiveDate,
+        limit: usize,
+    ) -> SqliteResult<std::collections::BTreeMap<chrono::NaiveDate, crate::market_regime::MarketBreadth>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cutoff = before_date.format("%Y-%m-%d").to_string();
+        let mut stmt = conn.prepare(
+            "SELECT trade_date, total_count, up_count, down_count, up_ratio,
+                    limit_down_count, median_pct_chg
+             FROM market_snapshots
+             WHERE trade_date < ?1 AND total_count >= 50
+             ORDER BY trade_date DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![cutoff, limit as i64], |row| {
+            let date_str: String = row.get(0)?;
+            let total: i64 = row.get(1)?;
+            let up: i64 = row.get(2)?;
+            let down: i64 = row.get(3)?;
+            let up_ratio: f64 = row.get(4)?;
+            let limit_down: i64 = row.get(5)?;
+            let median_pct: Option<f64> = row.get(6)?;
+            Ok((date_str, total, up, down, up_ratio, limit_down, median_pct))
+        })?;
+
+        let mut map = std::collections::BTreeMap::new();
+        for row in rows {
+            let (date_str, total, up, down, up_ratio, limit_down, median_pct) = row?;
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") {
+                map.insert(
+                    date,
+                    crate::market_regime::MarketBreadth {
+                        total_count: total.max(0) as usize,
+                        up_count: up.max(0) as usize,
+                        down_count: down.max(0) as usize,
+                        up_ratio,
+                        limit_down_count: limit_down.max(0) as usize,
+                        median_pct_chg: median_pct.filter(|v| v.is_finite()),
+                    },
+                );
+            }
+        }
+        Ok(map)
+    }
+}
+
+/// 每日市场环境与广度快照（落库用）
+#[derive(Debug, Clone)]
+pub struct MarketSnapshotRecord {
+    pub trade_date: chrono::NaiveDate,
+    pub total_count: usize,
+    pub up_count: usize,
+    pub down_count: usize,
+    pub up_ratio: f64,
+    pub limit_up_count: usize,
+    pub limit_down_count: usize,
+    pub max_board: u32,
+    pub median_pct_chg: Option<f64>,
+    pub env_score: f64,
+    pub sentiment_phase: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2115,5 +2237,76 @@ mod tests {
         );
         assert!(parsed.contains(&"code".to_string()));
         assert!(parsed.contains(&"name".to_string()));
+    }
+
+    #[test]
+    fn market_snapshots_upsert_and_query_recent_breadths() {
+        let dir = temp_app_dir("market-snapshots");
+        let db = Database::open(dir.clone()).unwrap();
+
+        let d1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let d2 = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let d3 = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        db.upsert_market_snapshot(&MarketSnapshotRecord {
+            trade_date: d1,
+            total_count: 5300,
+            up_count: 1500,
+            down_count: 3700,
+            up_ratio: 1500.0 / 5300.0,
+            limit_up_count: 32,
+            limit_down_count: 25,
+            max_board: 4,
+            median_pct_chg: Some(-1.12),
+            env_score: 36.5,
+            sentiment_phase: Some("ebb".to_string()),
+        })
+        .unwrap();
+
+        db.upsert_market_snapshot(&MarketSnapshotRecord {
+            trade_date: d2,
+            total_count: 5310,
+            up_count: 3400,
+            down_count: 1800,
+            up_ratio: 3400.0 / 5310.0,
+            limit_up_count: 68,
+            limit_down_count: 4,
+            max_board: 5,
+            median_pct_chg: Some(0.56),
+            env_score: 66.2,
+            sentiment_phase: Some("launch".to_string()),
+        })
+        .unwrap();
+
+        // 同日更新应覆盖而不是插入重复行
+        db.upsert_market_snapshot(&MarketSnapshotRecord {
+            trade_date: d2,
+            total_count: 5320,
+            up_count: 3600,
+            down_count: 1620,
+            up_ratio: 3600.0 / 5320.0,
+            limit_up_count: 72,
+            limit_down_count: 3,
+            max_board: 5,
+            median_pct_chg: Some(0.74),
+            env_score: 70.1,
+            sentiment_phase: Some("launch".to_string()),
+        })
+        .unwrap();
+
+        let recent = db.get_recent_market_breadths(d3, 5).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[&d1].up_count, 1500);
+        assert_eq!(recent[&d2].up_count, 3600);
+        assert_eq!(recent[&d2].limit_down_count, 3);
+        assert_eq!(recent[&d2].median_pct_chg, Some(0.74));
+
+        // 严格早于 d2 时只返回 d1
+        let before_d2 = db.get_recent_market_breadths(d2, 5).unwrap();
+        assert_eq!(before_d2.len(), 1);
+        assert!(before_d2.contains_key(&d1));
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

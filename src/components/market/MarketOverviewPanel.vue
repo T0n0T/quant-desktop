@@ -1,11 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useMarketStore, type MarketDirection } from '@/stores/market';
 import type { SectorItem } from '@/types';
 import { formatAmount, formatTurnoverDelta } from '@/utils/format';
-import { ChevronDown } from '@lucide/vue';
+import {
+  envScoreTone,
+  formatRatioPct,
+  sentimentPhaseTone,
+} from '@/utils/marketRegime';
+import { ChevronDown, ChevronRight } from '@lucide/vue';
+import MarketDetailDialog from './MarketDetailDialog.vue';
 
 const market = useMarketStore();
+const detailOpen = ref(false);
 
 const turnoverText = computed(() => formatAmount(market.overview?.turnover));
 /** 较昨日同期的增量：后端拿不到（盘前 / 休市 / 接口异常）时是 null，整块隐藏 */
@@ -15,6 +22,15 @@ const up = computed(() => market.overview?.up ?? 0);
 const down = computed(() => market.overview?.down ?? 0);
 const flat = computed(() => market.overview?.flat ?? 0);
 const breadthAvailable = computed(() => up.value + down.value + flat.value > 0);
+
+const regime = computed(() => market.overview?.regime ?? null);
+const envTone = computed(() => (regime.value ? envScoreTone(regime.value.state_5) : 'neutral'));
+const phaseTone = computed(() =>
+  regime.value ? sentimentPhaseTone(regime.value.sentiment_phase) : 'neutral',
+);
+const summaryTone = computed(() =>
+  regime.value?.sentiment_phase ? phaseTone.value : envTone.value,
+);
 
 const directionOptions: { key: MarketDirection; label: string }[] = [
   { key: 'up', label: '涨幅榜' },
@@ -51,8 +67,12 @@ function toggleExpand() {
   market.setExpanded(!market.expanded);
 }
 
+function openDetail() {
+  if (regime.value) detailOpen.value = true;
+}
+
 onMounted(() => {
-  // 无论展开与否都要轮询:折叠时标题栏的成交额/涨跌家数依赖它。
+  // 无论展开与否都要轮询:折叠时标题栏的成交额/涨跌家数与环境/情绪胶囊依赖它。
   // startRefresh 内部会先立即拉一次,再按后端 market_clock 的时段间隔排期。
   void market.startRefresh();
 });
@@ -64,22 +84,48 @@ onUnmounted(() => {
 
 <template>
   <section class="market-overview" aria-label="市场概览">
-    <!-- 收起态/标题栏 —— 始终显示 -->
-    <button
-      class="overview-header"
-      type="button"
-      :aria-expanded="market.expanded"
-      @click="toggleExpand"
-    >
-      <span class="header-title">
-        <ChevronDown
-          class="chevron"
-          :class="{ 'chevron-expanded': market.expanded }"
-          :size="10"
-          aria-hidden="true"
-        />
-        市场概览
-      </span>
+    <!-- 收起态/标题栏 —— 点击胶囊直达市场环境详情弹层，点击其余区域展开/收起板块榜 -->
+    <div class="overview-header" @click="toggleExpand">
+      <div class="header-left">
+        <button
+          class="header-title"
+          type="button"
+          :aria-expanded="market.expanded"
+          @click.stop="toggleExpand"
+        >
+          <ChevronDown
+            class="chevron"
+            :class="{ 'chevron-expanded': market.expanded }"
+            :size="10"
+            aria-hidden="true"
+          />
+          市场概览
+        </button>
+
+        <button
+          v-if="regime"
+          class="regime-chip"
+          type="button"
+          aria-label="查看市场环境与情绪详情"
+          title="点击查看市场环境与情绪详情"
+          @click.stop="openDetail"
+        >
+          <span class="chip-part" :class="`tone-${envTone}`">
+            <span class="chip-dot" aria-hidden="true"></span>
+            <span class="chip-k">环境</span>
+            <span class="chip-v tabular-nums">{{ Math.round(regime.total_score) }}</span>
+            <span class="chip-s">{{ regime.state_label }}</span>
+          </span>
+          <template v-if="regime.sentiment_label">
+            <span class="chip-sep" aria-hidden="true"></span>
+            <span class="chip-part" :class="`tone-${phaseTone}`">
+              <span class="chip-k">情绪</span>
+              <span class="chip-s">{{ regime.sentiment_label }}</span>
+            </span>
+          </template>
+          <ChevronRight class="chip-arrow" :size="12" aria-hidden="true" />
+        </button>
+      </div>
 
       <span class="header-right">
         <span class="turnover">
@@ -114,10 +160,43 @@ onUnmounted(() => {
         </span>
         <span v-else class="breadth-missing tabular-nums">--</span>
       </span>
-    </button>
+    </div>
 
     <!-- 展开态 body -->
     <div v-if="market.expanded" class="overview-body">
+      <!-- 紧凑市场环境/情绪摘要条 + 详情入口 -->
+      <div v-if="regime" class="regime-strip" :class="`strip-${summaryTone}`">
+        <div class="regime-strip-left">
+          <div class="regime-note">
+            <span>{{ regime.breadth_note }}</span>
+            <span class="regime-note-meta tabular-nums">
+              · 涨停 {{ regime.facts.limit_up_count }} 家
+              <template v-if="regime.limit_up_ma5 !== null">（MA5: {{ regime.limit_up_ma5.toFixed(1) }}）</template>
+              · 封板率 {{ formatRatioPct(regime.facts.seal_rate) }}
+              · 最高 {{ regime.facts.max_board }} 板
+            </span>
+          </div>
+          <div class="mini-dims tabular-nums">
+            <span class="mini-dim">盈利 <strong>{{ regime.profit_score.toFixed(1) }}</strong></span>
+            <span class="mini-dim">投机 <strong>{{ regime.speculation_score.toFixed(1) }}</strong></span>
+            <span class="mini-dim">韧性 <strong>{{ regime.resilience_score.toFixed(1) }}</strong></span>
+            <span class="mini-dim">趋势 <strong>{{ regime.trend_score.toFixed(1) }}</strong></span>
+            <span class="mini-sep" aria-hidden="true">|</span>
+            <span class="mini-dim">量能* <strong>{{ regime.volume_score.toFixed(1) }}</strong></span>
+            <span class="mini-dim">接力* <strong>{{ regime.relay_score.toFixed(1) }}</strong></span>
+            <span class="mini-dim">· 跌停 <strong>{{ regime.facts.limit_down_count }}</strong> · 炸板 <strong>{{ regime.facts.broken_limit_count }}</strong></span>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="detail-entry-btn"
+          @click="openDetail"
+        >
+          维度图与详情
+          <ChevronRight :size="12" aria-hidden="true" />
+        </button>
+      </div>
+
       <div class="direction-toggle" role="tablist" aria-label="板块榜单方向">
         <button
           v-for="opt in directionOptions"
@@ -191,6 +270,13 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+
+    <MarketDetailDialog
+      v-if="regime"
+      :show="detailOpen"
+      :regime="regime"
+      @close="detailOpen = false"
+    />
   </section>
 </template>
 
@@ -206,11 +292,10 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4);
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
   width: 100%;
   padding: var(--space-2) var(--space-4);
-  background: none;
-  border: none;
   cursor: pointer;
   font-family: var(--font-sans);
   color: var(--color-text-primary);
@@ -219,22 +304,36 @@ onUnmounted(() => {
 .overview-header:hover {
   background: var(--color-bg-elevated);
 }
-.overview-header:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: -2px;
+
+.header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .header-title {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: var(--font-sans);
   font-size: var(--text-sm);
   font-weight: var(--font-weight-semibold);
   color: var(--color-text-primary);
+  cursor: pointer;
   flex-shrink: 0;
 }
-/* 折叠 ▶ / 展开 ▼ —— 常见展开指示方向。原先基础态是 ▼、展开转 90° 成 ◀,
-   两个方向都不符合习惯,默认折叠后尤其容易误读。 */
+.header-title:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* 折叠 ▶ / 展开 ▼ —— 常见展开指示方向 */
 .chevron {
   color: var(--color-text-tertiary);
   transition: transform var(--transition-fast);
@@ -244,11 +343,82 @@ onUnmounted(() => {
   transform: rotate(0deg);
 }
 
+/* 统一市场状态复合胶囊：环境分 + 情绪阶段共用一枚按钮，直观对应同一个详情弹层 */
+.regime-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 8px 2px 9px;
+  border: 1px solid var(--color-border-1);
+  border-radius: var(--radius-full);
+  background: var(--color-surface-1);
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  white-space: nowrap;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+.regime-chip:hover {
+  background: var(--color-surface-2);
+  border-color: color-mix(in srgb, var(--color-accent) 55%, var(--color-border-1));
+}
+.regime-chip:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.chip-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.chip-k {
+  color: var(--color-text-tertiary);
+  font-weight: var(--font-weight-normal);
+}
+.chip-v {
+  font-family: var(--font-mono);
+  font-weight: var(--font-weight-bold);
+}
+.chip-s {
+  font-weight: var(--font-weight-semibold);
+}
+.chip-sep {
+  width: 1px;
+  height: 11px;
+  background: var(--color-border-1);
+  flex-shrink: 0;
+}
+.chip-arrow {
+  color: var(--color-text-tertiary);
+  margin-left: -2px;
+  transition: color var(--transition-fast), transform var(--transition-fast);
+}
+.regime-chip:hover .chip-arrow {
+  color: var(--color-accent);
+  transform: translateX(1px);
+}
+
+.tone-up { color: var(--color-up); }
+.tone-down { color: var(--color-down); }
+.tone-warn { color: var(--color-warning); }
+.tone-info { color: var(--color-accent); }
+.tone-neutral { color: var(--color-text-secondary); }
+
 .header-right {
   display: inline-flex;
   align-items: center;
   gap: var(--space-5);
   flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 /* 成交额 —— 视觉重心 */
@@ -267,10 +437,7 @@ onUnmounted(() => {
   color: var(--color-text-primary);
 }
 
-/* 较昨日同期 —— 与成交额同排但降一级：主数字仍是成交额本身。
-   颜色只落在数字上，且取涨跌令牌：放量用「涨」色、缩量用「跌」色，
-   设置里切「红涨绿跌 / 红跌绿涨」时这里跟着翻，不另立一套语义。
-   符号仍留在文字里 —— 颜色不是唯一信号（色觉障碍、红绿色弱都读不出）。 */
+/* 较昨日同期 —— 与成交额同排但降一级：主数字仍是成交额本身。 */
 .turnover-delta {
   display: inline-flex;
   align-items: baseline;
@@ -329,6 +496,97 @@ onUnmounted(() => {
   padding: var(--space-2) var(--space-4);
 }
 
+/* 展开态顶部摘要条 */
+.regime-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-2);
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-0);
+  background: var(--color-surface-1);
+}
+.strip-up {
+  background: color-mix(in srgb, var(--color-up) 6%, var(--color-surface-1));
+  border-color: color-mix(in srgb, var(--color-up) 22%, var(--color-border-0));
+}
+.strip-down {
+  background: color-mix(in srgb, var(--color-down) 6%, var(--color-surface-1));
+  border-color: color-mix(in srgb, var(--color-down) 22%, var(--color-border-0));
+}
+.strip-warn {
+  background: color-mix(in srgb, var(--color-warning) 6%, var(--color-surface-1));
+  border-color: color-mix(in srgb, var(--color-warning) 24%, var(--color-border-0));
+}
+.strip-info {
+  background: color-mix(in srgb, var(--color-accent) 6%, var(--color-surface-1));
+  border-color: color-mix(in srgb, var(--color-accent) 24%, var(--color-border-0));
+}
+
+.regime-strip-left {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.regime-note {
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-primary);
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.regime-note-meta {
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-normal);
+  color: var(--color-text-secondary);
+}
+.mini-dims {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+}
+.mini-dim strong {
+  color: var(--color-text-primary);
+  font-family: var(--font-mono);
+  font-weight: var(--font-weight-semibold);
+  margin-left: 2px;
+}
+.mini-sep {
+  color: var(--color-border-1);
+}
+.detail-entry-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--color-accent-dim);
+  border: 1px solid color-mix(in srgb, var(--color-accent) 34%, var(--color-border-0));
+  color: var(--color-accent);
+  font-size: var(--text-xs);
+  font-family: var(--font-sans);
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter var(--transition-fast);
+}
+.detail-entry-btn:hover {
+  filter: brightness(1.15);
+}
+.detail-entry-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
 /* 分段控件 —— 与股票详情里的周期切换(ChartSwitcher)保持同一套样式 */
 .direction-toggle {
   display: flex;
@@ -383,9 +641,7 @@ onUnmounted(() => {
   padding: 0;
 }
 
-/* 行 —— grid 定宽列:序号 / 名称 / 涨跌幅 / 领涨股。
-   涨跌幅与领涨股都是确定宽度,标签位置才不会被领涨股名称长度推着左右跑;
-   名称列独占剩余空间(1fr),空间不足时靠省略号截断而不是挤压其它列。 */
+/* 行 —— grid 定宽列:序号 / 名称 / 涨跌幅 / 领涨股 */
 .sector-row {
   position: relative;
   display: grid;
@@ -431,8 +687,6 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 定宽 + 右对齐:6 位(+6.82%)与 7 位(+20.00%)的标签同宽(56px = 7 位实测宽),
-   数字成列;若出现更长的数值则向左生长,不会撞到领涨股列 */
 .sector-pct {
   position: relative;
   justify-self: end;
@@ -448,8 +702,6 @@ onUnmounted(() => {
 .pct-down { background: var(--color-down-bg); color: var(--color-down); }
 /* 持平:中性底 + 次要文字色,不参与红绿语义 */
 .pct-flat { background: var(--color-surface-2); color: var(--color-text-secondary); }
-/* 104px ≈ 领涨(26px) + 间距 + 5 个汉字 / XD·*ST 前缀,是 A 股简称的实际上限。
-   左对齐:各行的「领涨」二字对齐成一条竖线,长短不一的是右侧股名,右侧本是空白 */
 .sector-leader {
   position: relative;
   color: var(--color-text-secondary);
@@ -458,7 +710,6 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 用色阶而非 opacity 区分主次:0.7 透明度会把 tertiary 压到 ~2.9:1,低于可读阈值 */
 .leader-label {
   margin-right: 4px;
   color: var(--color-text-tertiary);
