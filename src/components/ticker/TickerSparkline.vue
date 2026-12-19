@@ -17,6 +17,8 @@ const props = defineProps<{
   chartStyle: TickerChartStyle;
   /** 可选自定义画布宽度（默认 88px 给行情条，指数卡片可传更紧凑宽度） */
   width?: number;
+  /** 可选自定义画布高度（默认 30px 给行情条；主界面紧凑单元格可传 18–20px） */
+  height?: number;
   /** 实时行情给的兜底昨收（price - change） */
   prevClose?: number;
   /** 实时报价：在曲线末端追加一个点，让末端跟着报价的 2s 节奏动 */
@@ -31,7 +33,7 @@ const canvasRef = ref<HTMLCanvasElement | null>(null);
 // （utils/tickerSparkline 的几何常量），写两处数字迟早会漂。
 const canvasStyle = computed(() => ({
   width: `${props.width ?? SPARKLINE_CANVAS_WIDTH}px`,
-  height: `${SPARKLINE_CANVAS_HEIGHT}px`,
+  height: `${props.height ?? SPARKLINE_CANVAS_HEIGHT}px`,
 }));
 
 useTickerSparkline({

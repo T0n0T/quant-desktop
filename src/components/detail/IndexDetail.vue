@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
-import type { IndexQuote, PeriodType, SubIndicatorType, MainOverlayType } from '@/types';
+import type { IndexQuote, PeriodType, MainOverlayType } from '@/types';
 import { formatPrice, formatVolume, formatIndexCode } from '@/utils/format';
 import { useMinuteKUnavailable } from '@/composables/minutePeriod';
 import { useEscapeKey } from '@/composables/useEscapeKey';
+import { useSubPaneMode } from '@/composables/useSubPaneMode';
+import { X } from '@lucide/vue';
 import MinuteChart from './MinuteChart.vue';
 import KLineChart from './KLineChart.vue';
 import ChartSwitcher from './ChartSwitcher.vue';
 import SubIndicatorSwitcher from './SubIndicatorSwitcher.vue';
+import SubPaneModeToggle from './SubPaneModeToggle.vue';
 import MainOverlaySwitcher from './MainOverlaySwitcher.vue';
 
 const props = defineProps<{
@@ -21,8 +24,13 @@ const emit = defineEmits<{
 const isUp = computed(() => props.index.change_pct >= 0);
 
 const activePeriod = ref<PeriodType>('minute');
-const activeSubIndicator = ref<SubIndicatorType>('VOL');
 const activeMainOverlay = ref<MainOverlayType>('MA');
+const {
+  activeSubIndicator,
+  dualSubPane,
+  setActiveSubIndicator,
+  setDualSubPane,
+} = useSubPaneMode();
 
 // 新浪数据源不支持 1 分钟：若正在查看 1 分钟时切到新浪，自动回落到 5 分钟。
 useMinuteKUnavailable(activePeriod);
@@ -30,7 +38,7 @@ useMinuteKUnavailable(activePeriod);
 // Esc 关闭详情（面板挂载期间才监听）
 useEscapeKey(() => emit('close'));
 
-// 指数摘要卡片 (5 items — no open/high/low from API)
+// 指数摘要条：指数接口只带现价/涨跌/量额，不虚构开高低或换手率。
 const statCards = computed(() => [
   {
     label: '最新价',
@@ -63,216 +71,233 @@ const statCards = computed(() => [
 </script>
 
 <template>
-  <div class="index-detail">
-    <div class="detail-header">
-      <div class="detail-title">
+  <div class="index-detail" aria-label="指数详情">
+    <div class="index-detail-head">
+      <div class="index-title-row">
+        <span class="index-kind-chip">宽基指数</span>
         <span class="detail-name">{{ index.name }}</span>
-        <span class="detail-code">{{ formatIndexCode(index.code) }}</span>
+        <span class="detail-code tabular-nums">{{ formatIndexCode(index.code) }}</span>
       </div>
-      <button class="detail-close" @click="emit('close')" aria-label="关闭指数详情">&times;</button>
+      <button
+        type="button"
+        class="detail-close"
+        aria-label="关闭指数详情"
+        title="关闭指数详情 (Esc)"
+        @click="emit('close')"
+      >
+        <X :size="14" aria-hidden="true" />
+      </button>
     </div>
 
-    <div class="detail-body">
-      <!-- 摘要卡片网格 3×2 -->
-      <div class="summary-grid">
-        <div
-          v-for="card in statCards"
-          :key="card.label"
-          class="summary-card"
-          :class="{
-            'card-up': card.up === true,
-            'card-down': card.up === false,
-          }"
-        >
-          <span class="card-label">{{ card.label }}</span>
-          <span
-            class="card-value tabular-nums"
-            :class="{
-              'up': card.up === true,
-              'down': card.up === false,
-            }"
-          >{{ card.value }}</span>
-        </div>
+    <!-- 指数摘要：单行扁平指标带，不再用 3×2 圆角卡片 -->
+    <div class="summary-grid">
+      <div v-for="card in statCards" :key="card.label" class="summary-card">
+        <span class="card-label">{{ card.label }}</span>
+        <span
+          class="card-value tabular-nums"
+          :class="{ up: card.up === true, down: card.up === false }"
+        >{{ card.value }}</span>
       </div>
+    </div>
 
-      <!-- 全宽图表 -->
-      <div class="chart-section">
-        <div class="chart-toolbar">
-          <div class="chart-toolbar-group">
-            <ChartSwitcher v-model="activePeriod" />
-            <MainOverlaySwitcher
-              v-if="activePeriod !== 'minute'"
-              v-model="activeMainOverlay"
-            />
-          </div>
-          <SubIndicatorSwitcher
-            v-if="activePeriod !== 'minute'"
-            v-model="activeSubIndicator"
-          />
-        </div>
-        <MinuteChart
-          v-if="activePeriod === 'minute'"
-          :code="index.code"
-          market="CN"
-          :name="index.name"
-          :prev-close="index.price - index.change"
+    <!-- 全宽图表工具栏：与个股共用同一套周期 / 均线叠加 / 副图双模式 -->
+    <div class="chart-toolbar">
+      <div class="ct-left">
+        <ChartSwitcher v-model="activePeriod" />
+      </div>
+      <div v-if="activePeriod !== 'minute'" class="ct-right">
+        <MainOverlaySwitcher v-model="activeMainOverlay" />
+        <span class="ct-sep" aria-hidden="true"></span>
+        <SubIndicatorSwitcher
+          :model-value="activeSubIndicator"
+          @update:model-value="setActiveSubIndicator"
         />
-        <KLineChart
-          v-else
-          :code="index.code"
-          market="CN"
-          :name="index.name"
-          :period="activePeriod"
-          :sub-indicator="activeSubIndicator"
-          :main-overlay="activeMainOverlay"
+        <span class="ct-sep" aria-hidden="true"></span>
+        <SubPaneModeToggle
+          :model-value="dualSubPane"
+          @update:model-value="setDualSubPane"
         />
       </div>
+    </div>
+
+    <div class="chart-stage">
+      <MinuteChart
+        v-if="activePeriod === 'minute'"
+        :code="index.code"
+        market="CN"
+        :name="index.name"
+        :prev-close="index.price - index.change"
+      />
+      <KLineChart
+        v-else
+        :code="index.code"
+        market="CN"
+        :name="index.name"
+        :period="activePeriod"
+        :sub-indicator="activeSubIndicator"
+        :dual-sub-pane="dualSubPane"
+        :main-overlay="activeMainOverlay"
+      />
     </div>
   </div>
 </template>
 
 <style scoped>
 .index-detail {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  right: 0;
-  z-index: 10;
-  border-top: 1px solid var(--color-border, rgba(255,255,255,0.08));
-  background: var(--color-surface-1);
-  padding: 12px 16px;
-  /* 确定高度（而不是 max-height）才能让图表 flex 到剩余空间。上限同时受两条约束：
-     560px 是桌面上的舒适高度，100vh - 160px 保证小视口下不压到状态栏。
-     内容极短时由 overflow-y 兜底滚动，图表本身不再溢出。 */
-  height: min(560px, calc(100vh - 160px));
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
-  box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+  overflow: hidden;
+  background: var(--color-surface-0);
 }
 
-.detail-header {
+.index-detail-head {
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
   flex-shrink: 0;
-  margin-bottom: 12px;
+  padding: 0 8px 0 12px;
+  border-bottom: 1px solid var(--color-border-0);
+  background: var(--color-surface-0);
 }
-
-.detail-title {
+.index-title-row {
   display: flex;
   align-items: baseline;
   gap: 8px;
+  min-width: 0;
 }
-
-.detail-name {
-  font-size: 15px;
+.index-kind-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--color-star) 30%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--color-star-bg);
+  color: var(--color-star);
+  font-size: 9.5px;
   font-weight: 600;
-  color: var(--color-text-primary);
+  line-height: 1;
+  white-space: nowrap;
 }
-
+.detail-name {
+  color: var(--color-text-primary);
+  font-size: 13px;
+  font-weight: var(--font-weight-semibold);
+  white-space: nowrap;
+}
 .detail-code {
-  font-size: 12px;
   color: var(--color-text-tertiary);
   font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
 }
-
 .detail-close {
-  background: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  padding: 0;
   border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--color-text-tertiary);
-  font-size: 20px;
   cursor: pointer;
-  padding: 0 4px;
-  line-height: 1;
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
-.detail-close:hover { color: var(--color-text-primary); }
-
-.detail-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+.detail-close:hover {
+  background: var(--color-surface-3);
+  color: var(--color-text-primary);
+}
+.detail-close:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
 }
 
-/* 摘要卡片网格 */
 .summary-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 8px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   flex-shrink: 0;
+  border-bottom: 1px solid var(--color-border-1);
+  background: var(--color-surface-0);
 }
-
 .summary-card {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-2);
-  border: 1px solid var(--color-border-0);
-  transition: background var(--transition-fast);
+  gap: 1px;
+  min-width: 0;
+  padding: 5px 12px 6px;
+  border-right: 1px solid var(--color-border-0);
 }
-
-.summary-card.card-up {
-  background: var(--color-up-bg);
-}
-.summary-card.card-down {
-  background: var(--color-down-bg);
-}
-
+.summary-card:last-child { border-right: none; }
 .card-label {
-  font-size: 10px;
   color: var(--color-text-tertiary);
+  font-size: 10px;
+  line-height: 1.2;
 }
-
 .card-value {
-  font-size: 14px;
-  font-weight: 600;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
   color: var(--color-text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-
 .card-value.up { color: var(--color-up); }
 .card-value.down { color: var(--color-down); }
 
-.chart-section {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
 .chart-toolbar {
+  min-height: 32px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  padding: 3px 10px 3px 8px;
+  border-bottom: 1px solid var(--color-border-0);
+  background: var(--color-surface-0);
 }
-
-.chart-toolbar-group {
+.ct-left,
+.ct-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.ct-right { margin-left: auto; }
+.ct-sep {
+  width: 1px;
+  height: 13px;
+  margin: 0 3px;
+  flex-shrink: 0;
+  background: var(--color-border-2);
 }
 
-/* 矮视口收紧留白，摘要卡与标题各让出几像素给图表 */
+.chart-stage {
+  flex: 1;
+  min-height: 120px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+/* 矮视口收紧标题与摘要，给主图 + 双副图留出高度 */
 @media (max-height: 820px) {
-  .index-detail {
-    padding: 8px 16px 10px;
-  }
-  .detail-header {
-    margin-bottom: 8px;
-  }
-  .detail-body {
-    gap: 8px;
-  }
-  .summary-card {
-    padding: 6px 8px;
-  }
+  .index-detail-head { height: 27px; }
+  .summary-card { padding: 4px 10px; }
+  .chart-toolbar { min-height: 29px; padding-top: 2px; padding-bottom: 2px; }
 }
 </style>

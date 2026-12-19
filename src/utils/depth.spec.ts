@@ -35,16 +35,20 @@ describe('computeOrderBook', () => {
     });
 
     // 卖1 是 10.01（排在 asks 最后一位紧贴现价），卖4/卖5 缺失为 null
-    expect(ob.asks[4]).toEqual({ label: '卖1', level: { price: 10.01, volume: 100 } });
-    expect(ob.asks[3]).toEqual({ label: '卖2', level: { price: 10.02, volume: 200 } });
-    expect(ob.asks[2]).toEqual({ label: '卖3', level: { price: 10.03, volume: 300 } });
+    expect(ob.asks[4]).toEqual({ label: '卖1', level: { price: 10.01, volume: 100 }, cumulative: 100 });
+    expect(ob.asks[3]).toEqual({ label: '卖2', level: { price: 10.02, volume: 200 }, cumulative: 300 });
+    expect(ob.asks[2]).toEqual({ label: '卖3', level: { price: 10.03, volume: 300 }, cumulative: 600 });
     expect(ob.asks[1].level).toBeNull();
     expect(ob.asks[0].level).toBeNull();
 
     // 买1 是 10.00（排在 bids 第一位紧贴现价）
-    expect(ob.bids[0]).toEqual({ label: '买1', level: { price: 10.00, volume: 600 } });
-    expect(ob.bids[1]).toEqual({ label: '买2', level: { price: 9.99, volume: 200 } });
-    expect(ob.bids[2]).toEqual({ label: '买3', level: { price: 9.98, volume: 400 } });
+    expect(ob.bids[0]).toEqual({ label: '买1', level: { price: 10.00, volume: 600 }, cumulative: 600 });
+    expect(ob.bids[1]).toEqual({ label: '买2', level: { price: 9.99, volume: 200 }, cumulative: 800 });
+    expect(ob.bids[2]).toEqual({ label: '买3', level: { price: 9.98, volume: 400 }, cumulative: 1200 });
+    expect(ob.asks[1].cumulative).toBeUndefined();
+    expect(ob.asks[0].cumulative).toBeUndefined();
+    expect(ob.bids[3].cumulative).toBeUndefined();
+    expect(ob.bids[4].cumulative).toBeUndefined();
 
     expect(ob.totalBid).toBe(1200);
     expect(ob.totalAsk).toBe(600);
@@ -69,6 +73,28 @@ describe('computeOrderBook', () => {
     });
     expect(sellOnly.weibi).toBe(-100);
     expect(sellOnly.bidRatio).toBe(0);
+  });
+
+  it('累计量按盘口深度方向累加：卖5→卖1递减、买1→买5递增，且容忍缺失与负量', () => {
+    const ob = computeOrderBook({
+      code: 'sh600519',
+      asks: [
+        { price: 10.02, volume: 20 },
+        { price: 10.01, volume: -5 },
+        { price: 10.04, volume: 80 },
+      ],
+      bids: [
+        { price: 10.00, volume: 50 },
+        { price: 9.97, volume: 70 },
+      ],
+    });
+    // 展示顺序 卖5..卖1 = 空、空、卖3(80→100)、卖2(20→20)、卖1(-5 夹到 0→0)
+    expect(ob.asks.map((s) => s.cumulative)).toEqual([undefined, undefined, 100, 20, 0]);
+    // 买1 50 → 买2 70（累计 120）→ 买3/买4/买5 空
+    expect(ob.bids.map((s) => s.cumulative)).toEqual([50, 120, undefined, undefined, undefined]);
+    expect(ob.totalAsk).toBe(100);
+    expect(ob.totalBid).toBe(120);
+    expect(ob.maxVol).toBe(80);
   });
 });
 

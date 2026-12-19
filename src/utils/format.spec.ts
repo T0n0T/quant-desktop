@@ -10,6 +10,7 @@ import {
   formatMarketPhase,
   formatUsExtendedMove,
   getQuotePrecision,
+  marketTag,
 } from './format';
 
 // 「较昨同期」的增量界面会按应用配色上色（放量=涨色、缩量=跌色，随 cn/us
@@ -43,6 +44,27 @@ describe('formatIndexCode', () => {
     expect(formatIndexCode('s_sz399001')).toBe('sz399001');
     expect(formatIndexCode('sh000001')).toBe('sh000001');
     expect(formatIndexCode('')).toBe('');
+  });
+});
+
+describe('marketTag', () => {
+  it('A 股按交易所细分并单独识别科创/创业', () => {
+    expect(marketTag('sh600519', 'GP-A')).toBe('沪A');
+    expect(marketTag('sh688981', 'GP-A')).toBe('科创');
+    expect(marketTag('sh689009', 'GP-A')).toBe('科创');
+    expect(marketTag('sz000001', 'GP-A')).toBe('深A');
+    expect(marketTag('sz300750', 'GP-A')).toBe('创业');
+    expect(marketTag('sz301308', 'GP-A')).toBe('创业');
+    expect(marketTag('bj830799', 'GP-A')).toBe('北A');
+  });
+
+  it('指数/ETF/LOF/B 股标签保持不变', () => {
+    expect(marketTag('sh000001', 'ZS')).toBe('沪指');
+    expect(marketTag('sz399001', 'ZS')).toBe('深指');
+    expect(marketTag('sh510300', 'ETF')).toBe('ETF');
+    expect(marketTag('sz159929', 'ETF')).toBe('ETF');
+    expect(marketTag('sz161725', 'LOF')).toBe('LOF');
+    expect(marketTag('sh900901', 'GP-B')).toBe('沪B');
   });
 });
 

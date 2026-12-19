@@ -13,7 +13,7 @@ npm run site:images   # 仅换截图时手动跑；依赖本机 Chrome（CHROME_
 
 ## 素材与配色
 
-- 截图住在仓库根 `screenshots/`（README 也用），`website/assets/` 由 `site-assets.mjs` 复制生成并 gitignore。**不要放回 `public/`**：`public/` 会整体进 `dist/`，而 `tauri.conf.json` 的 `frontendDist` 指向 `dist`，截图会被打进安装包（当时 1.9MB，应用一处没引用）。挪位置必须在**同一提交**里改 README —— github.com 按仓库相对路径渲染。
+- 截图住在仓库根 `screenshots/`（README 也用），`website/assets/` 由 `site-assets.mjs` 复制生成并 gitignore。当前只保留主界面夜间/日间两张源图及其 600/1100/2057 WebP 派生图；旧功能截图已经清掉，不要再从旧版 README/上游补回来。**不要放回 `public/`**：`public/` 会整体进 `dist/`，而 `tauri.conf.json` 的 `frontendDist` 指向 `dist`，截图会被打进安装包（当时 1.9MB，应用一处没引用）。挪位置必须在**同一提交**里改 README —— github.com 按仓库相对路径渲染。
 - 配色与 [../src/assets/styles/variables.css](../src/assets/styles/variables.css) 同源，且是仓库里唯一一处有意重复（站点没有构建步骤）。改应用的 surface / text / accent token 时要同步这里；`--page-*` / `--glow-*` 等氛围 token 是站点自己的。
 - 主题契约与应用一致：`<html data-theme>`，`<head>` 内联脚本在首帧前定好，`app.js` 只做增强（禁用 JS 页面仍完整可读，`.reveal` 由 `.js` 类门控），没有网络请求。
 - **不引 webfont**（`fonts.googleapis.com` 在国内基本加载不出）；科技感靠等宽栈。
@@ -24,10 +24,10 @@ npm run site:images   # 仅换截图时手动跑；依赖本机 Chrome（CHROME_
 2057px 源图 → `<picture>` + WebP 三档（600 / 1100 / 2057），外加 favicon 32/180、品牌图标 128、1200×630 社交卡。产物**提交进仓库**，CI 不需要浏览器。三条坑：
 
 - `canvas.toDataURL` 在 `file://` 下会因 canvas taint 抛 SecurityError —— Chrome 必须加 `--allow-file-access-from-files`。
-- **目标宽 > 源宽时必须整个跳过**（文件名永远等于真实宽度）：曾产出 1298px 却叫 `-2057.webp`，HTML 写 `2057w`，浏览器会算出错误的密度。源图比所有目标都小的（行情条 344×59）直接出 PNG。
+- **目标宽 > 源宽时必须整个跳过**（文件名永远等于真实宽度）：曾产出 1298px 却叫 `-2057.webp`，HTML 写 `2057w`，浏览器会算出错误的密度。
 - `background-clip: text` 会静默吃掉溢出元素框的字形；配 `width: max-content`。
 
-另外：`<picture>` 需 `display: contents`（否则成为 grid/flex 子项，算错列宽与 `place-items`）；`<img>` 的 `height` 属性是定值，CSS 必须配 `height: auto`。`ticker-dark/light.png` 只有 344×59，必须原尺寸展示（`.ticker-runway` 为此存在，`aspect-ratio: auto`）。
+另外：`<picture>` 需 `display: contents`（否则成为 grid/flex 子项，算错列宽）；`<img>` 的 `height` 属性是定值，CSS 必须配 `height: auto`。
 
 ## 内容页与顶栏一致性
 
@@ -46,7 +46,7 @@ npm run site:images   # 仅换截图时手动跑；依赖本机 Chrome（CHROME_
 
 ## Hero 轮播与回到顶部
 
-- 五张截图，首张是日间主题；**不自动播放**。
+- 两张主界面截图，首张是日间主题；**不自动播放**。
 - 左右按钮常显（触摸设备没有 hover），跟主题走；非当前页设 `aria-hidden`。
 - 方向键只在焦点进入 `.carousel` 时接管，否则会劫持页面滚动；触摸滑动不调 `preventDefault`。
 - 首尾各挂一张克隆页，`transitionend` 后加 `.is-snap` 瞬移到真图 —— 否则「末张→首张」会横穿三张。

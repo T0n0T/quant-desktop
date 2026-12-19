@@ -192,7 +192,7 @@
       slides.forEach(function (slide, i) {
         // The other slides are only translated out of view, so they are still
         // in the accessibility tree — without this a screen reader reads all
-        // five screenshots at once.
+        // slides at once.
         slide.setAttribute('aria-hidden', i === index ? 'false' : 'true');
       });
 

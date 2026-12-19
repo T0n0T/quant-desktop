@@ -128,8 +128,8 @@
   border-color: var(--color-accent);
 }
 .settings-page .cbx:checked {
-  background: var(--color-accent);
-  border-color: var(--color-accent);
+  background: var(--color-cta-bg);
+  border-color: var(--color-cta-bg);
 }
 .settings-page .cbx:checked::after {
   content: '';
@@ -138,7 +138,7 @@
   top: 1px;
   width: 4px;
   height: 8px;
-  border: solid #fff;
+  border: solid var(--color-cta-fg);
   border-width: 0 1.8px 1.8px 0;
   transform: rotate(43deg);
 }

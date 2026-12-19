@@ -598,6 +598,21 @@ impl Database {
         Ok(())
     }
 
+    /// 批量彻底删除自选（自选表多选删除）。单事务提交，重复或不存在的 id 都是无操作。
+    pub fn remove_watches(&self, ids: &[i64]) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.unchecked_transaction()?;
+        for id in ids {
+            tx.execute(
+                "DELETE FROM watch_group_members WHERE watch_id = ?1",
+                params![id],
+            )?;
+            tx.execute("DELETE FROM watchlist WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 把一只自选移出某个分组。
     ///
     /// 若它因此在**所有**分组里都不存在了，就顺手从池中删掉并返回 true ——
@@ -2062,6 +2077,30 @@ mod tests {
         assert!(
             snap.groups.iter().all(|g| g.watch_ids.is_empty()),
             "彻底删除应清掉全部关联，不留悬空 watch_id"
+        );
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).expect("临时测试目录应可清理");
+    }
+
+    #[test]
+    fn remove_watches_deletes_batch_in_one_transaction() {
+        let dir = temp_app_dir("purge-batch");
+        let db = Database::open(dir.clone()).unwrap();
+        let g1 = db.get_watchlist_snapshot().unwrap().default_group_id;
+        let g2 = db.add_watch_group("科技").unwrap().id;
+        db.add_watch("sz300750", "CN", "宁德时代", &[g1]).unwrap();
+        db.add_watch("sh600519", "CN", "贵州茅台", &[g1]).unwrap();
+        let a = watch_id_of(&db, "sz300750");
+        let b = watch_id_of(&db, "sh600519");
+        db.set_watch_groups(a, &[g1, g2]).unwrap();
+
+        db.remove_watches(&[a, b, 9999]).unwrap();
+        let snap = db.get_watchlist_snapshot().unwrap();
+        assert!(snap.items.is_empty());
+        assert!(
+            snap.groups.iter().all(|g| g.watch_ids.is_empty()),
+            "批量删除应清掉全部分组关联，并忽略不存在的 id"
         );
 
         drop(db);

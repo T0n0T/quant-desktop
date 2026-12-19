@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 行情条：显示开关、透明背景、点击唤醒、单次轮播条数、轮播间隔、轮播范围。
+// 行情条：显示开关、新自选自动进入、透明背景、点击唤醒、单次轮播条数、轮播间隔、轮播范围。
 import { computed, ref, watch } from 'vue';
 import { useSettingsStore } from '@/stores/settings';
 import { useWatchlistStore } from '@/stores/watchlist';
@@ -210,7 +210,7 @@ function rowTone(pct: string): 'up' | 'down' {
 
 <template>
   <section class="panel">
-    <p class="panel-hint">桌面右下角悬浮的行情小窗：显示开关、外观与轮播范围。</p>
+    <p class="panel-hint">桌面右下角悬浮的行情小窗：显示开关、新自选收录、外观与轮播范围。</p>
 
     <div class="card">
       <div class="card-body">
@@ -220,6 +220,18 @@ function rowTone(pct: string): 'up' | 'down' {
             :value="settings.tickerVisible"
             aria-label="显示行情条"
             @update:value="settings.setTickerVisible($event)"
+          />
+        </SettingsRow>
+
+        <SettingsRow
+          title="新加入自选自动进入行情条"
+          description="开启后，之后新增或导入的股票会自动显示在悬浮行情条；不会修改已有自选"
+        >
+          <NSwitch
+            size="small"
+            :value="settings.tickerAutoIncludeNew"
+            aria-label="新加入自选自动进入行情条"
+            @update:value="settings.setTickerAutoIncludeNew($event)"
           />
         </SettingsRow>
 

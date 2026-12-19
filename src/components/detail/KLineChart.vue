@@ -10,6 +10,8 @@ const props = defineProps<{
   name?: string;
   period: PeriodType;
   subIndicator: SubIndicatorType;
+  /** true = VOLUME + 振荡指标双副图；false = 单副图（当前选中的指标） */
+  dualSubPane?: boolean;
   mainOverlay: MainOverlayType;
 }>();
 
@@ -21,6 +23,7 @@ const { loading, error, initChart, loadData } = useChart({
   market: computed(() => props.market),
   name: computed(() => props.name ?? ''),
   subIndicator: computed(() => props.subIndicator),
+  dualSubPane: computed(() => props.dualSubPane ?? false),
   mainOverlay: computed(() => props.mainOverlay),
 });
 

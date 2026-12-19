@@ -1,21 +1,32 @@
 <script setup lang="ts">
+// 五档盘口：顶部横向双列（左买盘 / 右卖盘），每列 买1→买5 / 卖1→卖5 自上而下。
+// 两列都用「委比 / 委买占比 / 委卖占比」同一口径；挂单量条按十档最大挂单量归一化。
+// 盘口数据仍每 3 秒拉取，统计值通过 meta 事件交给 StockDetail 的盘口标题栏展示。
 import { ref, onMounted, onUnmounted, watch, computed } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import type { Depth } from '@/types';
-import { getQuotePrecision, formatVolume } from '@/utils/format';
+import { formatPrice, getQuotePrecision, formatVolume } from '@/utils/format';
 import { computeOrderBook, formatWeibi } from '@/utils/depth';
 
 const props = defineProps<{
   code: string;
   market: string;
-  /** 最新价（窄栏竖排模式居中分割条展示） */
-  currentPrice?: number | null;
-  /** 当日涨跌方向（决定居中最新价语义色） */
-  isUp?: boolean;
+}>();
+
+interface DepthMeta {
+  ready: boolean;
+  weibiText: string;
+  weibiClass: '' | 'up' | 'down';
+  bidPct: number;
+  askPct: number;
+}
+
+const emit = defineEmits<{
+  meta: [meta: DepthMeta];
 }>();
 
 const depth = ref<Depth | null>(null);
-const loading = ref(false);
+const loading = ref(true);
 const error = ref('');
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
 let fetchEpoch = 0;
@@ -65,324 +76,195 @@ watch(() => [props.code, props.market], () => {
 });
 
 const book = computed(() => computeOrderBook(depth.value));
-const weibiText = computed(() => formatWeibi(book.value.weibi));
-const weibiClass = computed(() => {
-  const w = book.value.weibi;
-  if (w === null || w === 0) return '';
-  return w > 0 ? 'up' : 'down';
-});
+const askSlots = computed(() => [...book.value.asks].reverse());
 
-const centerPriceText = computed(() => {
-  if (props.currentPrice == null || !Number.isFinite(props.currentPrice)) return '--';
-  return props.currentPrice.toFixed(getQuotePrecision(props.code, props.currentPrice));
-});
+function barWidth(volume: number | undefined, maxVol: number): string {
+  if (volume == null || !(volume > 0) || !(maxVol > 0)) return '0%';
+  return `${Math.min(94, (volume / maxVol) * 94).toFixed(1)}%`;
+}
 
 function formatLevelPrice(price: number): string {
   return price.toFixed(getQuotePrecision(props.code, price));
 }
 
-function barWidth(vol: number, max: number): string {
-  return `${Math.max((vol / max) * 100, 3).toFixed(1)}%`;
+/** 盘口数量单位在标题语义里是「手」，单元格只留紧凑数字。 */
+function formatLevelVolume(volume: number): string {
+  return formatVolume(volume).replace(/手$/, '');
 }
+
+watch(
+  book,
+  (b) => {
+    emit('meta', {
+      ready: depth.value !== null,
+      weibiText: formatWeibi(b.weibi),
+      weibiClass: b.weibi === null || !Number.isFinite(b.weibi) || b.weibi === 0
+        ? ''
+        : b.weibi > 0 ? 'up' : 'down',
+      bidPct: b.bidRatio,
+      askPct: 100 - b.bidRatio,
+    });
+  },
+  { immediate: true },
+);
+
+// 供模板兜底使用，避免与计算属性重名。
+const priceText = (price: number) => formatPrice(price, '--', getQuotePrecision(props.code, price));
 </script>
 
 <template>
-  <div class="depth-panel">
-    <div class="depth-header">
-      <span class="depth-title">五档盘口</span>
-      <div class="depth-weibi-group">
-        <div
-          class="weibi-track header-weibi-track"
-          role="img"
-          :aria-label="`委买占比 ${book.bidRatio.toFixed(0)}%`"
-        >
-          <span class="weibi-bid" :style="{ width: `${book.bidRatio.toFixed(1)}%` }"></span>
-          <span class="weibi-ask" :style="{ width: `${(100 - book.bidRatio).toFixed(1)}%` }"></span>
-        </div>
-        <span class="depth-weibi tabular-nums" :class="weibiClass" title="委比 = (委买手数 - 委卖手数) / (委买手数 + 委卖手数)">
-          <span class="weibi-label">委比</span>
-          {{ weibiText }}
-        </span>
-      </div>
-    </div>
+  <section class="depth-panel" aria-label="五档盘口">
+    <div v-if="loading && !depth" class="depth-placeholder">加载盘口...</div>
+    <div v-else-if="error && !depth" class="depth-placeholder error" role="alert">{{ error }}</div>
 
-    <div v-if="loading" class="depth-placeholder">加载盘口...</div>
-    <div v-else-if="error" class="depth-placeholder error">{{ error }}</div>
-
-    <!-- 宽抽屉默认采用紧凑双列（左买1-5 | 右卖1-5，仅占 5 行高）；窄侧栏（<320px）自动退回经典 10 行竖排阶梯 -->
-    <div v-else class="depth-ladder">
-      <div class="depth-group asks">
-        <div
-          v-for="slot in book.asks"
-          :key="slot.label"
-          class="depth-row"
-        >
-          <span
-            v-if="slot.level"
-            class="depth-bar ask-bar"
-            :style="{ width: barWidth(slot.level.volume, book.maxVol) }"
-            aria-hidden="true"
-          ></span>
-          <span class="depth-slot-label">{{ slot.label }}</span>
-          <span class="depth-price ask-price tabular-nums">
-            {{ slot.level ? formatLevelPrice(slot.level.price) : '--' }}
-          </span>
-          <span class="depth-vol tabular-nums">
-            {{ slot.level ? formatVolume(slot.level.volume) : '--' }}
-          </span>
-        </div>
-      </div>
-
-      <div class="depth-mid">
-        <span class="depth-mid-price tabular-nums" :class="isUp === undefined ? '' : isUp ? 'up' : 'down'">
-          {{ centerPriceText }}
-        </span>
-        <div
-          class="weibi-track"
-          role="img"
-          :aria-label="`委买占比 ${book.bidRatio.toFixed(0)}%`"
-        >
-          <span class="weibi-bid" :style="{ width: `${book.bidRatio.toFixed(1)}%` }"></span>
-          <span class="weibi-ask" :style="{ width: `${(100 - book.bidRatio).toFixed(1)}%` }"></span>
-        </div>
-      </div>
-
-      <div class="depth-group bids">
+    <div v-else class="depth-groups">
+      <div class="depth-side bids" role="group" aria-label="买盘五档">
         <div
           v-for="slot in book.bids"
           :key="slot.label"
-          class="depth-row"
+          class="d-row bid"
+          :class="{ 'is-empty': !slot.level }"
+          :title="slot.level
+            ? `${slot.label} ${priceText(slot.level.price)} · 挂单 ${formatVolume(slot.level.volume)}`
+            : `${slot.label} 暂无挂单`"
         >
           <span
             v-if="slot.level"
-            class="depth-bar bid-bar"
+            class="d-bar bid-bar"
             :style="{ width: barWidth(slot.level.volume, book.maxVol) }"
             aria-hidden="true"
           ></span>
-          <span class="depth-slot-label">{{ slot.label }}</span>
-          <span class="depth-price bid-price tabular-nums">
+          <span class="d-slot">{{ slot.label }}</span>
+          <span class="d-price bid-price tabular-nums">
             {{ slot.level ? formatLevelPrice(slot.level.price) : '--' }}
           </span>
-          <span class="depth-vol tabular-nums">
-            {{ slot.level ? formatVolume(slot.level.volume) : '--' }}
+          <span class="d-vol tabular-nums">
+            {{ slot.level ? formatLevelVolume(slot.level.volume) : '--' }}
+          </span>
+        </div>
+      </div>
+
+      <div class="depth-side asks" role="group" aria-label="卖盘五档">
+        <div
+          v-for="slot in askSlots"
+          :key="slot.label"
+          class="d-row ask"
+          :class="{ 'is-empty': !slot.level }"
+          :title="slot.level
+            ? `${slot.label} ${priceText(slot.level.price)} · 挂单 ${formatVolume(slot.level.volume)}`
+            : `${slot.label} 暂无挂单`"
+        >
+          <span
+            v-if="slot.level"
+            class="d-bar ask-bar"
+            :style="{ width: barWidth(slot.level.volume, book.maxVol) }"
+            aria-hidden="true"
+          ></span>
+          <span class="d-slot">{{ slot.label }}</span>
+          <span class="d-price ask-price tabular-nums">
+            {{ slot.level ? formatLevelPrice(slot.level.price) : '--' }}
+          </span>
+          <span class="d-vol tabular-nums">
+            {{ slot.level ? formatLevelVolume(slot.level.volume) : '--' }}
           </span>
         </div>
       </div>
     </div>
-  </div>
+  </section>
 </template>
 
 <style scoped>
 .depth-panel {
-  container-type: inline-size;
-  container-name: depth-panel;
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 6px 10px;
+  overflow: hidden;
   background: var(--color-surface-0);
-  border: 1px solid var(--color-border-0);
-  border-radius: var(--radius-md);
-  flex-shrink: 0;
-}
-
-.depth-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 4px;
-}
-
-.depth-title {
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-semibold);
-  color: var(--color-text-secondary);
-}
-
-.depth-weibi-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.depth-weibi {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-semibold);
-  color: var(--color-text-secondary);
-}
-.weibi-label {
-  font-family: var(--font-sans);
-  font-weight: var(--font-weight-normal);
-  color: var(--color-text-tertiary);
 }
 
 .depth-placeholder {
-  height: 90px;
+  flex: 1;
+  min-height: 100px;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: var(--text-xs);
+  padding: 12px;
   color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
 }
 .depth-placeholder.error { color: var(--color-error); }
 
-/* 宽容器默认：买1-5 在左、卖1-5 在右，5 行高度把纵向视野让给图表 */
-.depth-ladder {
+.depth-groups {
+  flex: 0 0 auto;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 0 12px 5px;
 }
-
-.depth-group {
+.depth-side {
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  min-width: 0;
+}
+.depth-side.bids { padding-right: 12px; }
+.depth-side.asks {
+  padding-left: 12px;
+  border-left: 1px solid var(--color-border-1);
 }
 
-.depth-group.bids {
-  order: 1;
-  padding-right: 8px;
-}
-
-.depth-group.asks {
-  order: 2;
-  /* book.asks 为 卖5→卖1，反排后 卖1 与左侧 买1 同居首行对齐 */
-  flex-direction: column-reverse;
-  border-left: 1px solid var(--color-border-0);
-  padding-left: 8px;
-}
-
-.depth-row {
+.d-row {
   position: relative;
   display: grid;
-  grid-template-columns: 26px minmax(0, 1fr) auto;
+  grid-template-columns: 30px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 4px;
-  height: 17px;
-  padding: 0 4px;
-  font-size: var(--text-xs);
-  font-family: var(--font-mono);
-  border-radius: 3px;
+  column-gap: 2px;
+  height: 20px;
+  padding: 0 2px;
   overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1;
 }
-
-.depth-bar {
+.d-row > span:not(.d-bar) {
+  position: relative;
+  z-index: 1;
+}
+.d-bar {
   position: absolute;
-  right: 0;
   top: 1px;
-  bottom: 1px;
-  border-radius: 2px;
-  opacity: 0.16;
+  bottom: 2px;
+  right: 0;
+  z-index: 0;
+  border-radius: 1px;
   pointer-events: none;
   transition: width var(--transition-fast);
 }
-.bid-bar { background: var(--color-up); }
-.ask-bar { background: var(--color-down); }
+.bid-bar { background: color-mix(in srgb, var(--color-up) 20%, transparent); }
+.ask-bar { background: color-mix(in srgb, var(--color-down) 20%, transparent); }
 
-.depth-slot-label {
-  position: relative;
-  font-family: var(--font-sans);
-  font-size: 11px;
+.d-slot {
+  padding-left: 2px;
   color: var(--color-text-tertiary);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
   white-space: nowrap;
 }
-.depth-price {
-  position: relative;
-  font-weight: var(--font-weight-semibold);
+.d-price {
+  padding-left: 2px;
+  font-weight: 600;
   white-space: nowrap;
 }
-.depth-vol {
-  position: relative;
-  text-align: right;
-  color: var(--color-text-secondary);
-  white-space: nowrap;
-}
+.bid .d-price { color: var(--color-up); }
+.ask .d-price { color: var(--color-down); }
+.is-empty .d-price { color: var(--color-text-tertiary); font-weight: 400; }
 
-.bid-price, .up { color: var(--color-up); }
-.ask-price, .down { color: var(--color-down); }
-
-.depth-mid {
-  display: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 4px 5px;
-  margin: 2px 0;
-  border-top: 1px dashed var(--color-border-1);
-  border-bottom: 1px dashed var(--color-border-1);
-}
-.depth-mid-price {
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  font-weight: var(--font-weight-bold);
+.d-vol {
+  padding-right: 2px;
   color: var(--color-text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  text-align: right;
+  white-space: nowrap;
 }
-.weibi-track {
-  display: flex;
-  width: 96px;
-  height: 5px;
-  border-radius: var(--radius-full);
-  overflow: hidden;
-  background: var(--color-surface-2);
-}
-.header-weibi-track {
-  width: 60px;
-  height: 4px;
-}
-.weibi-bid {
-  background: var(--color-up);
-  transition: width var(--transition-fast);
-}
-.weibi-ask {
-  background: var(--color-down);
-  transition: width var(--transition-fast);
-}
-
-/* 窄侧栏模式（如窄窗底部分栏左侧 224px 栏）：自动切回经典 10 行竖排阶梯 */
-@container depth-panel (max-width: 319px) {
-  .header-weibi-track {
-    display: none;
-  }
-  .depth-placeholder {
-    height: 180px;
-  }
-  .depth-ladder {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .depth-group.asks {
-    order: 0;
-    flex-direction: column;
-    border-left: none;
-    padding-left: 0;
-  }
-  .depth-group.bids {
-    order: 0;
-    padding-right: 0;
-  }
-  .depth-mid {
-    display: flex;
-  }
-}
-
-@media (max-height: 820px) {
-  .depth-panel {
-    padding: 5px 8px;
-  }
-  .depth-row {
-    height: 16px;
-  }
-  .depth-placeholder {
-    height: 84px;
-  }
-  .depth-mid {
-    padding: 2px 5px;
-  }
-}
+.is-empty .d-vol { color: var(--color-text-tertiary); }
 </style>

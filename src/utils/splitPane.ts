@@ -5,7 +5,8 @@
 export const SPLIT_MIN_DRAWER_WIDTH = 380;
 export const SPLIT_MAX_DRAWER_WIDTH = 760;
 export const SPLIT_MIN_WATCHLIST_WIDTH = 360;
-export const SPLIT_DEFAULT_RATIO = 0.43;
+/** 默认右栏约占工作区 47.8%：1388px 窗口下约 663px，对齐设计图右侧终端宽度。 */
+export const SPLIT_DEFAULT_RATIO = 0.478;
 export const SPLIT_DRAWER_STORAGE_KEY = 'quant:detail-drawer-width';
 
 export interface SplitBounds {
@@ -16,8 +17,8 @@ export interface SplitBounds {
 /**
  * 根据当前工作区容器总宽计算右侧详情抽屉允许的宽度区间。
  * 同时保证：
- * - 右侧抽屉不小于 380px（保证报价头、单行摘要、图表和竖排五档不拥挤）；
- * - 右侧抽屉不超过 760px 且不超过容器 65%；
+ * - 右侧工作台不小于 380px（保证双列五档、工具栏与图表不拥挤）；
+ * - 右侧工作台不超过 760px 且不超过容器 65%；
  * - 左侧自选表至少保留 360px 可读宽度。
  */
 export function getDrawerBounds(containerWidth: number): SplitBounds {
@@ -38,7 +39,7 @@ export function clampDrawerWidth(desired: number, containerWidth: number): numbe
   return Math.round(Math.min(Math.max(desired, min), max));
 }
 
-/** 默认抽屉宽度：占工作区约 43%，落在合法范围内。 */
+/** 默认抽屉宽度：占工作区约 47.8%，落在合法范围内。 */
 export function defaultDrawerWidth(containerWidth: number): number {
   const safeContainer = Number.isFinite(containerWidth) && containerWidth > 0 ? containerWidth : 1200;
   return clampDrawerWidth(Math.round(safeContainer * SPLIT_DEFAULT_RATIO), safeContainer);

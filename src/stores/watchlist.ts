@@ -116,6 +116,23 @@ export const useWatchlistStore = defineStore('watchlist', () => {
   }
 
   /**
+   * 批量彻底删除（自选表多选删除）。后端单事务提交、只广播一次变更事件；
+   * 失败时数据库整体不变，把错误交给调用方提示，不用全局 error 替换整张表。
+   */
+  async function removeManyStocks(targets: Pick<WatchItem, 'id'>[]) {
+    if (targets.length === 0) return;
+    const ids = targets.map((target) => target.id).filter((id) => Number.isFinite(id));
+    error.value = null;
+    try {
+      await invoke('remove_watches', { ids });
+      await fetchWatchlist();
+    } catch (e) {
+      console.error('[watchlist] removeManyStocks failed:', e);
+      throw e;
+    }
+  }
+
+  /**
    * 把自选移出当前分组。若它是最后所属的分组，后端会连股票一起删掉
    * —— 前端菜单文案随之切换为「删除自选」，所以这个行为对用户是可预期的。
    */
@@ -251,7 +268,7 @@ export const useWatchlistStore = defineStore('watchlist', () => {
     itemsById, activeGroup, visibleItems, tickerItems,
     groupsOf, groupName,
     fetchWatchlist,
-    addStock, removeStock, removeFromActiveGroup, setWatchGroups,
+    addStock, removeStock, removeManyStocks, removeFromActiveGroup, setWatchGroups,
     moveTop, moveUp, moveDown, reorderGroupMembers,
     addGroup, renameGroup, deleteGroup, reorderGroups,
     setTickerEnabled, setTickerEnabledBulk, reorderTicker,

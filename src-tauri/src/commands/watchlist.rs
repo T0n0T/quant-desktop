@@ -60,6 +60,20 @@ pub fn remove_watch(
     Ok(())
 }
 
+/// 批量彻底删除自选（自选表多选删除）。单事务落库后只广播一次变更事件。
+#[tauri::command]
+pub fn remove_watches(
+    app_handle: tauri::AppHandle,
+    db: State<'_, Arc<Database>>,
+    ids: Vec<i64>,
+) -> Result<(), String> {
+    db.remove_watches(&ids)
+        .map_err(|e| db_error("remove_watches", e))?;
+    emit_or_warn(&app_handle, "watchlist-changed", ());
+    log::info!("[watchlist] removed {} watch(es) from all groups", ids.len());
+    Ok(())
+}
+
 /// 把自选移出某个分组。返回 true 表示它因此不属于任何分组、已被连根删除
 /// —— 前端据此在菜单里把文案换成「删除自选」，所以这个返回值是行为契约的一部分。
 #[tauri::command]

@@ -1,41 +1,14 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, defineComponent, h, ref, inject, onMounted } from 'vue';
+import { computed } from 'vue';
 import { useQuoteStore } from '@/stores/quote';
 import { useSettingsStore } from '@/stores/settings';
+import { useWorkspaceStore } from '@/stores/workspace';
 import type { IndexQuote } from '@/types';
 import IndexCard from './IndexCard.vue';
-import DetailLoading from '@/components/detail/DetailLoading.vue';
-import { prefetchWhenIdle } from '@/utils/prefetch';
-import { CLEAR_INDEX_DETAIL_KEY } from '@/utils/keys';
-
-/**
- * 指数详情同样懒加载：它复用 KLineChart，会把 klinecharts 带进首屏。
- * 两个入口（这里与 WatchlistTable）都必须异步，否则 klinecharts 仍会被静态链加载。
- */
-const loadIndexDetail = () => import('@/components/detail/IndexDetail.vue');
-
-const IndexDetail = defineAsyncComponent({
-  loader: loadIndexDetail,
-  loadingComponent: defineComponent({
-    render: () => h(DetailLoading, { variant: 'index' }),
-  }),
-  delay: 120,
-});
 
 const quote = useQuoteStore();
 const settings = useSettingsStore();
-
-const indexDetailCoord = inject<{
-  registerClearIndexFn: (fn: () => void) => void;
-  clearStockDetail: () => void;
-} | undefined>(CLEAR_INDEX_DETAIL_KEY);
-
-onMounted(() => {
-  indexDetailCoord?.registerClearIndexFn(() => {
-    selectedIndex.value = null;
-  });
-  prefetchWhenIdle(loadIndexDetail);
-});
+const workspace = useWorkspaceStore();
 
 /**
  * 顶栏实际展示的指数：按设置里的顺序与勾选过滤。
@@ -54,25 +27,14 @@ const displayIndices = computed<IndexQuote[]>(() => {
     .filter((i): i is IndexQuote => i !== undefined);
 });
 
-const selectedIndex = ref<IndexQuote | null>(null);
-
 function handleSelect(index: IndexQuote) {
-  if (selectedIndex.value?.code === index.code) {
-    // Toggle: deselect
-    selectedIndex.value = null;
-  } else {
-    indexDetailCoord?.clearStockDetail();
-    selectedIndex.value = index;
-  }
-}
-
-function handleCloseDetail() {
-  selectedIndex.value = null;
+  // 与个股选中互斥；指数详情改由上半区工作区懒加载渲染，不再在指数条下方弹浮层。
+  workspace.toggleIndex(index);
 }
 
 // Expose for parent coordination
 defineExpose({
-  clearSelection: () => { selectedIndex.value = null; },
+  clearSelection: () => { workspace.clearIndex(); },
 });
 </script>
 
@@ -83,7 +45,7 @@ defineExpose({
         v-for="idx in displayIndices"
         :key="idx.code"
         :index="idx"
-        :selected="selectedIndex?.code === idx.code"
+        :selected="workspace.selectedIndex?.code === idx.code"
         @select="handleSelect"
       />
     </div>
@@ -93,11 +55,6 @@ defineExpose({
       {{ settings.indexCodes.length === 0 ? '未选择指数，请在设置中勾选' : '等待指数数据...' }}
     </div>
 
-    <IndexDetail
-      v-if="selectedIndex"
-      :index="selectedIndex"
-      @close="handleCloseDetail"
-    />
   </div>
 </template>
 
@@ -105,24 +62,32 @@ defineExpose({
 .index-section {
   flex-shrink: 0;
   position: relative;
-  border-bottom: 1px solid var(--color-border-0);
+  background: var(--color-surface-0);
+  border-bottom: 1px solid var(--color-border-1);
 }
 
 .index-bar {
   display: flex;
   flex-wrap: nowrap;
   justify-content: flex-start;
-  gap: 10px;
-  padding: 8px var(--space-4);
+  gap: 0;
+  height: var(--index-bar-height, 40px);
+  padding: 0;
   background: var(--color-surface-0);
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.index-bar::-webkit-scrollbar {
+  display: none;
 }
 
 .index-placeholder {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
+  height: var(--index-bar-height, 40px);
+  padding: 0 14px;
   color: var(--color-text-tertiary);
   font-size: var(--text-xs);
 }

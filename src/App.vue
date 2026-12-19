@@ -42,47 +42,87 @@ onErrorCaptured((err, instance, info) => {
 });
 
 /**
- * naive-ui 主题覆盖 —— 只映射语义色（主色/信息/错误/边框/文字），**不碰表面色**。
+ * naive-ui 主题覆盖 —— OKX 中性单色 + 纯黑自选表。
  *
- * cardColor / modalColor / popoverColor 有意保持 naive-ui 默认：弹窗、右键
- * 菜单、卡片和自选表的底色维持默认的中性灰/白观感，是用户 2026-09 的明确
- * 选择 —— 设置页提交(905baa4)曾把它们统一覆盖成 surface-3，看过之后被否。
+ * cardColor / modalColor / popoverColor 有意保持 naive-ui 默认，不压成纯黑：
+ * 设置页提交 905baa4 曾统一覆盖表面色，导致弹层/表头跟着变样而被否。浮层仍靠
+ * 自身的中性灰抬升层与 1px 边框和画布区分。
  *
- * ⚠ NDataTable 的 tdColor/thColor 默认派生自 cardColor（darkTheme 默认
- * neutralCard = rgb(24,24,28)，与页面 #0d1117 近融，正是自选表一直以来的
- * 旧观感）。以后若要再覆盖 cardColor，必须同时给 DataTable 单独覆盖，否则
- * 整张自选表会跟着浮层一起换底色 —— 905baa4 的回归就是这么来的。
+ * NDataTable 的 tdColor/thColor 默认派生自 cardColor（darkTheme 默认
+ * neutralCard = rgb(24,24,28)），所以纯黑仅通过 `DataTable` 单独覆盖，不牵连
+ * 弹窗、右键菜单等浮层。905baa4 的回归正是「改了全局表面色却没单独给表」。
+ *
+ * 全局主色改为高对比中性色后，实心主按钮/勾选框的图标文字必须同步使用
+ * --color-cta-fg 对应的对比色：深色下是黑字，浅色下是白字，避免白底白字。
+ * 开关的激活轨道用翡翠绿，让「已开启」有独立于中性主色的语义。
  *
  * 色值在这里是字面量而不是 var()：naive-ui 的主题覆盖在 JS 里做颜色运算
  * （derive 出 hover/pressed），CSS 变量在它那里只是不透明字符串，塞进去算不出来。
- * 现有代码里的 primaryColor 已经是这个写法，保持一致。
  */
 const themeOverrides = computed<GlobalThemeOverrides>(() => {
   const isDark = settings.theme === 'dark';
   const c = isDark
     ? {
-        border0: '#1e293b',
-        textPrimary: '#e6edf3',
-        textTertiary: '#6e7681',
-        primary: '#58a6ff',
-        primaryHover: '#79b8ff',
-        primaryPressed: '#388bfd',
-        error: '#f85149',
-        errorHover: '#ff7b72',
-        errorPressed: '#d13a33',
-        accentDim: 'rgba(88, 166, 255, 0.12)',
+        border0: '#161616',
+        border1: '#222222',
+        textPrimary: '#f3f5f8',
+        textSecondary: '#c2c8d1',
+        textTertiary: '#7a828f',
+        primary: '#eceff4',
+        primaryHover: '#ffffff',
+        primaryPressed: '#d1d5db',
+        info: '#eceff4',
+        infoHover: '#ffffff',
+        infoPressed: '#d1d5db',
+        error: '#f6465d',
+        errorHover: '#ff7b8f',
+        errorPressed: '#cf3349',
+        accentDim: 'rgba(255, 255, 255, 0.09)',
+        ctaFg: '#0b0b0b',
+        checkboxBorder: '#555555',
+        switchActive: '#0ecb81',
+        table: {
+          thColor: '#000000',
+          tdColor: '#000000',
+          tdColorHover: '#141414',
+          thColorHover: '#0a0a0a',
+          borderColor: '#161616',
+          thTextColor: '#7a828f',
+          tdTextColor: '#c2c8d1',
+          tdPaddingSmall: '4px 10px',
+          thPaddingSmall: '4px 10px',
+        },
       }
     : {
-        border0: '#d0d7de',
-        textPrimary: '#1f2328',
-        textTertiary: '#8b949e',
-        primary: '#0969da',
-        primaryHover: '#2180e0',
-        primaryPressed: '#085bb8',
-        error: '#d1242f',
-        errorHover: '#e5484d',
-        errorPressed: '#a40e26',
-        accentDim: 'rgba(9, 105, 218, 0.08)',
+        border0: '#eef0f2',
+        border1: '#e2e5e9',
+        textPrimary: '#111318',
+        textSecondary: '#3b424d',
+        textTertiary: '#6b7280',
+        primary: '#111318',
+        primaryHover: '#252830',
+        primaryPressed: '#000000',
+        info: '#111318',
+        infoHover: '#252830',
+        infoPressed: '#000000',
+        error: '#e22943',
+        errorHover: '#f04d63',
+        errorPressed: '#b91c35',
+        accentDim: 'rgba(17, 19, 24, 0.06)',
+        ctaFg: '#ffffff',
+        checkboxBorder: '#b8c0cc',
+        switchActive: '#009c64',
+        table: {
+          thColor: '#ffffff',
+          tdColor: '#ffffff',
+          tdColorHover: '#f5f6f8',
+          thColorHover: '#fafafa',
+          borderColor: '#eef0f2',
+          thTextColor: '#6b7280',
+          tdTextColor: '#3b424d',
+          tdPaddingSmall: '4px 10px',
+          thPaddingSmall: '4px 10px',
+        },
       };
 
   return {
@@ -91,15 +131,15 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
       primaryColorHover: c.primaryHover,
       primaryColorPressed: c.primaryPressed,
       primaryColorSuppl: c.primary,
-      infoColor: c.primary,
-      infoColorHover: c.primaryHover,
-      infoColorPressed: c.primaryPressed,
-      infoColorSuppl: c.primary,
+      infoColor: c.info,
+      infoColorHover: c.infoHover,
+      infoColorPressed: c.infoPressed,
+      infoColorSuppl: c.info,
       errorColor: c.error,
       errorColorHover: c.errorHover,
       errorColorPressed: c.errorPressed,
       errorColorSuppl: c.error,
-      borderColor: c.border0,
+      borderColor: c.border1,
       dividerColor: c.border0,
       // 正文与标题用主文字色；弱化文字用 tertiary 而不是 naive-ui 默认的
       // 「主色叠透明度」—— 那套算法在深色底上会压到 3:1 以下
@@ -107,8 +147,33 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
       textColor1: c.textPrimary,
       textColor2: c.textPrimary,
       textColor3: c.textTertiary,
+      placeholderColor: c.textTertiary,
+      iconColor: c.textSecondary,
+      iconColorHover: c.textPrimary,
+      iconColorPressed: c.textPrimary,
       hoverColor: c.accentDim,
     },
+    Button: {
+      textColorPrimary: c.ctaFg,
+      textColorHoverPrimary: c.ctaFg,
+      textColorPressedPrimary: c.ctaFg,
+      textColorFocusPrimary: c.ctaFg,
+      textColorDisabledPrimary: c.ctaFg,
+    },
+    Checkbox: {
+      checkMarkColor: c.ctaFg,
+      checkMarkColorDisabled: c.ctaFg,
+      checkMarkColorDisabledChecked: c.ctaFg,
+      colorChecked: c.primary,
+      border: `1px solid ${c.checkboxBorder}`,
+      borderChecked: `1px solid ${c.primary}`,
+      borderFocus: `1px solid ${c.primary}`,
+      boxShadowFocus: `0 0 0 2px ${c.accentDim}`,
+    },
+    Switch: {
+      railColorActive: c.switchActive,
+    },
+    DataTable: c.table,
   };
 });
 

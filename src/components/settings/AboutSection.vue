@@ -221,17 +221,18 @@ const recentEntries = computed(() => parseChangelog(changelogRaw).slice(0, RECEN
   transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
 }
 .check-btn:hover:not(:disabled) {
-  background: var(--color-accent);
-  color: #fff;
+  background: var(--color-cta-bg);
+  border-color: var(--color-cta-bg);
+  color: var(--color-cta-fg);
 }
 .check-btn:disabled {
   opacity: 0.6;
   cursor: not-allowed;
 }
 .check-btn.ok {
-  border-color: var(--color-up);
-  background: transparent;
-  color: var(--color-up);
+  border-color: var(--color-live);
+  background: var(--color-live-bg);
+  color: var(--color-live);
 }
 .check-btn.found {
   border-color: var(--color-accent);
@@ -363,12 +364,13 @@ const recentEntries = computed(() => parseChangelog(changelogRaw).slice(0, RECEN
 }
 /* Star 是主推动作：实底强调；商店好评次之，描边即可 */
 .support-btn.primary {
-  border-color: var(--color-accent);
-  background: var(--color-accent);
-  color: #fff;
+  border-color: var(--color-cta-bg);
+  background: var(--color-cta-bg);
+  color: var(--color-cta-fg);
 }
 .support-btn.primary:hover {
-  filter: brightness(1.1);
-  color: #fff;
+  border-color: var(--color-cta-hover);
+  background: var(--color-cta-hover);
+  color: var(--color-cta-fg);
 }
 </style>

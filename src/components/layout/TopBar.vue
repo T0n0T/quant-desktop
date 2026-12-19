@@ -188,7 +188,7 @@ onUnmounted(() => {
   /* 右侧零内边距，让窗口三键贴齐窗口右上边缘（VS Code / Win11 体验） */
   padding: 0 0 0 12px;
   background: var(--color-surface-1);
-  border-bottom: 1px solid var(--color-border-0);
+  border-bottom: 1px solid var(--color-border-1);
   flex-shrink: 0;
   user-select: none;
 }
@@ -206,15 +206,15 @@ onUnmounted(() => {
   display: block;
   width: 16px;
   height: 16px;
-  border-radius: 4px;
+  border-radius: var(--radius-md);
   flex-shrink: 0;
 }
 
 .brand-name {
-  font-size: var(--text-sm);
+  font-size: 12.5px;
   font-weight: var(--font-weight-semibold);
   color: var(--color-text-primary);
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
   white-space: nowrap;
 }
 
@@ -224,8 +224,9 @@ onUnmounted(() => {
   gap: 5px;
   height: 19px;
   padding: 0 7px;
-  border-radius: var(--radius-full);
-  font-size: 11px;
+  border: 1px solid var(--color-border-0);
+  border-radius: var(--radius-md);
+  font-size: 10.5px;
   font-weight: var(--font-weight-medium);
   background: var(--color-surface-2);
   color: var(--color-text-secondary);
@@ -234,61 +235,58 @@ onUnmounted(() => {
 
 .session-pill.session-morning,
 .session-pill.session-afternoon {
-  background: rgba(34, 197, 94, 0.12);
-  color: #22c55e;
-}
-[data-theme="light"] .session-pill.session-morning,
-[data-theme="light"] .session-pill.session-afternoon {
-  background: rgba(22, 163, 74, 0.10);
-  color: #15803d;
+  background: var(--color-live-bg);
+  border-color: var(--color-live-border);
+  color: var(--color-live);
 }
 .session-pill.session-pre {
   background: var(--color-warning-bg);
+  border-color: var(--color-warning-border);
   color: var(--color-warning);
 }
 
 .session-dot {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: currentColor;
   flex-shrink: 0;
 }
 .session-dot.pulsing {
-  box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 28%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 22%, transparent);
 }
 .session-rate {
   font-family: var(--font-mono);
-  font-size: 10px;
-  opacity: 0.85;
+  font-size: 9.5px;
+  opacity: 0.9;
 }
 
 /* ── Center: VS Code Command Center Pill ── */
 .tb-search {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  width: clamp(220px, 28vw, 350px);
-  height: 24px;
-  padding: 0 7px 0 9px;
-  border: 1px solid var(--color-border-1);
+  gap: 7px;
+  width: clamp(220px, 28vw, 330px);
+  height: 22px;
+  padding: 0 6px 0 9px;
+  border: 1px solid var(--color-border-2);
   border-radius: var(--radius-md);
   background: var(--color-surface-0);
   color: var(--color-text-tertiary);
   font-family: var(--font-sans);
-  font-size: var(--text-xs);
+  font-size: 11px;
   cursor: pointer;
   transition: border-color var(--transition-fast), color var(--transition-fast),
     background var(--transition-fast);
 }
 .tb-search:hover {
-  border-color: color-mix(in srgb, var(--color-accent) 55%, var(--color-border-1));
+  border-color: var(--color-text-tertiary);
   color: var(--color-text-secondary);
-  background: var(--color-surface-2);
+  background: var(--color-surface-1);
 }
 .tb-search:focus-visible {
   outline: 2px solid var(--color-accent);
-  outline-offset: 1px;
+  outline-offset: 0;
 }
 .tb-search-icon {
   flex-shrink: 0;
@@ -304,13 +302,13 @@ onUnmounted(() => {
 .tb-kbd {
   flex-shrink: 0;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
   line-height: 1;
-  padding: 2px 5px;
-  border-radius: 3px;
-  background: var(--color-surface-2);
-  border: 1px solid var(--color-border-0);
-  color: var(--color-text-tertiary);
+  padding: 1px 4px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-3);
+  border: 1px solid var(--color-border-2);
+  color: var(--color-text-secondary);
 }
 
 /* ── Right: Tools + Window Controls ── */
@@ -326,28 +324,28 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding-right: 8px;
+  padding-right: 10px;
 }
 
 .tb-chrome-sep {
   width: 1px;
-  height: 16px;
-  background: var(--color-border-0);
+  height: 14px;
+  background: var(--color-border-1);
   flex-shrink: 0;
 }
 
 .tb-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 23px;
+  gap: 4px;
+  height: 22px;
   padding: 0 8px;
-  border: 1px solid var(--color-border-0);
+  border: 1px solid var(--color-border-1);
   border-radius: var(--radius-md);
   background: var(--color-surface-2);
   color: var(--color-text-secondary);
   font-family: var(--font-sans);
-  font-size: var(--text-xs);
+  font-size: 11px;
   font-weight: var(--font-weight-medium);
   white-space: nowrap;
   cursor: pointer;
@@ -357,7 +355,7 @@ onUnmounted(() => {
 }
 .tb-chip:hover {
   color: var(--color-text-primary);
-  border-color: var(--color-border-1);
+  border-color: var(--color-border-2);
   background: var(--color-surface-3);
 }
 .tb-chip:focus-visible,
@@ -367,14 +365,14 @@ onUnmounted(() => {
 }
 
 .tb-ds {
-  background: var(--color-accent-dim);
-  border-color: color-mix(in srgb, var(--color-accent) 28%, transparent);
-  color: var(--color-accent);
+  background: var(--color-surface-2);
+  border-color: var(--color-border-1);
+  color: var(--color-text-secondary);
 }
 .tb-ds:hover {
-  background: color-mix(in srgb, var(--color-accent) 20%, transparent);
-  border-color: color-mix(in srgb, var(--color-accent) 45%, transparent);
-  color: var(--color-accent);
+  background: var(--color-surface-3);
+  border-color: var(--color-border-2);
+  color: var(--color-text-primary);
 }
 .ds-label { line-height: 1; }
 .ds-swap-icon { flex-shrink: 0; }
@@ -389,7 +387,7 @@ onUnmounted(() => {
 }
 .tb-ticker-btn.active { color: var(--color-text-primary); }
 .tb-ticker-btn.active .ticker-dot {
-  background: #22c55e;
+  background: var(--color-live);
   opacity: 1;
 }
 
@@ -397,10 +395,10 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 25px;
-  height: 23px;
+  width: 24px;
+  height: 22px;
   padding: 0;
-  border: 1px solid var(--color-border-0);
+  border: 1px solid var(--color-border-1);
   border-radius: var(--radius-md);
   background: var(--color-surface-2);
   color: var(--color-text-secondary);
@@ -410,14 +408,14 @@ onUnmounted(() => {
 }
 .tb-icon-btn:hover {
   color: var(--color-text-primary);
-  border-color: var(--color-border-1);
+  border-color: var(--color-border-2);
   background: var(--color-surface-3);
 }
 
 .tb-settings-btn.active {
-  background: var(--color-accent-dim);
-  border-color: color-mix(in srgb, var(--color-accent) 35%, transparent);
-  color: var(--color-accent);
+  background: var(--color-surface-3);
+  border-color: var(--color-border-2);
+  color: var(--color-text-primary);
 }
 
 @media (max-width: 960px) {

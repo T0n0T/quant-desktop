@@ -149,6 +149,7 @@ CSP 必须放行 `connect-src 'self' ipc: http://ipc.localhost`（Windows 走 `h
 **Stores（Pinia）**
 - `quote.ts` — 监听行情事件，`Map<"market:code", Quote>` 做 O(1) 查找；`indices` 存整个候选池，`IndexBar` 按设置过滤排序。
 - `watchlist.ts` — 只存快照，其余全部本地派生（`activeGroup`/`visibleItems`/`tickerItems`）。写操作一律「一次 IPC + 重拉快照」，不做乐观更新 —— 归属、顺序、孤儿处理都在后端，猜会漂；唯一例外是 `setTickerEnabled` 先翻本地再同步。
+- `workspace.ts` — 主界面纯前端选中态（`selectedStock`/`selectedIndex` 互斥，含 `stockQuote`/`watchedItem` 派生）；不写 SQLite。非自选标的的临时预览由这里轮询 `get_stock_quote`，加入自选后让位于行情缓存。
 - `settings.ts` — 键值表 + 全部派生为 `computed`（单一口径）。**主题是三态**：库里的 `themeMode` ∈ `system`/`dark`/`light`，窗口用的 `theme` 只会是 `dark`/`light`。`theme` 变 → 立即落 `<html data-theme>`（`immediate`，首帧前就位）；`themeMode` 变 → 先把**模式**交原生层，**再**重读 `matchMedia`（顺序反了读到的是被钉的值）；系统主题变化只在 `system` 下采纳。`setSetting` 广播 `settings-changed`，ticker 用 `applyRemoteSetting` 就地更新且**不回写不重播**。
 - `updater.ts` — 更新状态机，监听后端事件。
 
@@ -156,12 +157,20 @@ CSP 必须放行 `connect-src 'self' ipc: http://ipc.localhost`（Windows 走 `h
 
 **`utils/webLog.ts`** — 前端日志桥（见 Logging）。
 
-**组件地图** — `AppLayout` 之下两块：设置页（`components/settings/`，覆盖式整页，`KeepAlive` 保留分区状态，`v-if` 卸载看盘界面以停轮询并在返回时重建自选表）；看盘界面 `TopBar` / `IndexBar` / `MarketOverviewPanel` / `WatchlistTable`（含 `GroupTabs`、添加/删除/导入弹框、`GroupPicker`）/ `StockDetail`（分时/K 线/深度/摘要）/ `StatusBar`。不要在这里维护完整层级树 —— 代码即地图。
+**纯前端工具（`src/utils/`）** — 不依赖 Tauri 的算术与解析尽量放这里并配单测：`splitPane`（左右分栏宽度钳制/拖拽/默认比例与 localStorage）、`paneSize`（单副图/双副图高度 `28%/48–80px` 与双副图 localStorage 偏好）、`watchlistSort`（表头排序及缺失值沉底）、`watchlistText`（粘贴文本切词/代码识别/相邻配对/去重）、`importResults`（同批导入重复结果降级为 `exists`）、`longPressDrag`（420ms/6px 长按阈值、纵横落点与边缘自动滚动增量）、`depth`（五档展示数据）、`dragSort`（通用下标移动）。组件只留 DOM 事件、状态与提交 IPC，不要在组件里另写一份算法。
+
+**组件地图** — `AppLayout` 之下两块：设置页（`components/settings/`，覆盖式整页，`KeepAlive` 保留分区状态，`v-if` 卸载看盘界面以停轮询并在返回时重建自选表）；看盘界面 `TopBar` / `IndexBar` / `MarketOverviewPanel` / `WatchlistTable` / `StatusBar`。**全局 `HeroBar` 已移除**；`HeroBar` 只以嵌入模式放在 `StockDetail` 顶部。
+
+- **左右工作区（[WatchlistTable.vue](src/components/watchlist/WatchlistTable.vue)）** — `.watchlist-workspace` 左栏 `.watchlist-pane`（`GroupTabs`、操作区、选择条、`NDataTable`、添加/删除/导入弹框）与右栏 `.workbench-pane`（选中指数异步加载 `IndexDetail`，选中个股异步加载 `StockDetail`，否则空态），中间 `.pane-resizer` 可拖拽/键盘调整、双击恢复默认。两点必须保持：**StockDetail 与 IndexDetail 都异步**（否则 klinecharts 回到首屏）；窄窗口仍保持左右分栏，宽度只改 `--detail-pane-width` 并让表格内部横向滚动兜底。分栏宽度默认约 47.8%，范围 380–760px 且给左表留至少 360px，偏好只写 localStorage（`quant:detail-drawer-width`），不新增默认设置键。
+- **个股详情（[StockDetail.vue](src/components/detail/StockDetail.vue)）** — 纵向为 `<HeroBar />`（嵌入的 KPI 身份/价格/操作 + 8 格指标）→ `.quote-panel`（标签可切五档盘口 / 盘面信息；五档由 `DepthPanel` 双列显示买 1→5、卖 1→5 并回报委比给头部；无五档但已有报价时落 `StockSummary` 5×2 紧凑摘要；整个盘口区可折叠并记住偏好）→ `.terminal-main`（周期/叠加/副图工具栏 + `flex:1` 图表）。不要再加回圆形单字徽标或全局顶部 Hero 行。
+- **长按拖拽排序** — 鼠标/触控笔在自选行按住 420ms 进入同组手工排序（6px 抖动取消）；分组标签同样长按横向排序。两种手势只呈现一个跟随指针的 ghost + 独立 fixed 插入线（`row-drag-drop-line` / `tab-drag-drop-line`），不要把落点线改回 `td::after` / 伪元素靠边画：贴边的伪元素会把标签视口撑出 1–2px 的滚动溢出，触发多余滚动箭头与自动滚动。仅在 `sortState===null`（自选顺序）允许行拖动；按字段排序时只弹一次轻提示、不清排序。提交传**当前分组的完整 `watch_ids`** 给 `reorderGroupMembers`，或完整分组 id 顺序给 `reorderGroups`；目标未变不发 IPC，拖完不改变当前选中、详情、勾选或激活分组。Esc / `pointercancel` / blur 取消；Esc 用捕获阶段监听并 `stopImmediatePropagation()`，只放弃拖动，不冒泡到详情页的 Esc 关闭监听。取消或拖完后下一次 click 必须被吞掉，避免误选/误切分组。只做同组内与分组间排序，**不做跨组拖股票**。
+- **右键菜单与批量条** — 个股右键只留置顶/上移/下移/添加到分组/从本组移除/删除自选，核心播报开关由行内星标与批量条按钮负责；多选右键只留批量删除/取消选择。`handleCtxSelect` 仍保留 `grp:` 分支用于「添加到分组」。
+- **批量导入（[ImportWatchlistDialog.vue](src/components/watchlist/ImportWatchlistDialog.vue)）** — 主入口是 textarea 粘贴文本，`watchlistText.parsePastedWatchlist` 只做纯文本切词/代码识别/名称配对/去重（不建股票字典）；识别条数、跳过、合并重复和预览实时显示。CSV/Excel 文件、拖放、模板下载保留为辅助入口，选择文件与编辑文本会互相清源。提交仍是一次 `import_watchlist`，返回经 `collapseDuplicateImportResults` 把同批同 `(market, code)` 的重复成功降级为已存在。
 
 - 设置页共用原语：`SettingsRow`（标签 + 常驻说明，不靠 placeholder）、`SegmentedControl`（与 `ChartSwitcher`、概览方向同一套视觉）、`DragSortList`（拖拽 + `Alt+↑/↓` + 行内按钮）。开关用 `NSwitch size="small"`，下拉用 `NSelect size="small"`（原生 `<select>` 的展开列表不跟主题）。共用样式在 [settings.css](src/assets/styles/settings.css)，以 `.settings-page` 为祖先。
 - 分组删除确认（[DeleteGroupDialog.vue](src/components/watchlist/DeleteGroupDialog.vue)）：两份名单逐只列名称 + 代码；孤儿并入**展示顺序里第一个别的分组**（不能取 `defaultGroupId`，被删的恰是默认分组时那正是它自己；与后端 fallback 规则一致）；最后一个分组时菜单项禁用。
 - 自选删除确认（[DeleteStockDialog.vue](src/components/watchlist/DeleteStockDialog.vue)）：列出会从哪些分组消失。只剩一个分组时「从本组移除」与「删除自选」等价，菜单里只留后者。两个确认框共用 [ConfirmDialog.vue](src/components/common/ConfirmDialog.vue) 外壳（默认焦点在「取消」）。
-- 分组标签栏（[GroupTabs.vue](src/components/watchlist/GroupTabs.vue)）：滚动条隐藏，但可滚动提示不能省 —— 纵向滚轮转横向、两侧渐隐 + 箭头按钮、当前分组自动滚入视野；「新建分组」固定在滚动区外。只留 `overflow-x: auto` 会把溢出内容变成鼠标用户看不见也滚不到的死角。
+- 分组标签栏（[GroupTabs.vue](src/components/watchlist/GroupTabs.vue)）：滚动条隐藏，但可滚动提示不能省 —— 纵向滚轮转横向、两侧渐隐 + 箭头按钮、当前分组自动滚入视野；「新建分组」固定在滚动区外。只留 `overflow-x: auto` 会把溢出内容变成鼠标用户看不见也滚不到的死角。长按横向拖动时禁用滚轮滑行，指针靠左右边自动滚动；单击、双击重命名、右键左移/右移保持不变。
 - 行情条（`TickerBar`）：跨分组按 `ticker_order` 轮播，每屏 `ticker_items_per_page` 条、按 `ticker_rotate_seconds`（默认 3 秒）翻页，悬停暂停，点击恢复主窗口（受 `ticker_click_wakes` 控制）；只播 `ticker_enabled`；`watchlist-changed` 触发重拉。挂图时每行是「左列上下两行（名称 / 价格+涨跌）| 右侧 88×30 迷你分时」；`ticker_chart_mode` 默认关，关掉时左列退回 `display: contents`，行恢复一行三段的紧凑高度。美股盘前/盘后/夜盘副标是 **6px** 小字，压在涨跌列里，不单独占一行；同时只缩小美股的价格/涨跌字号（其他市场保持原字号），行高最多因此比上游多 6px。迷你分时横轴 09:30–15:00（早盘只铺 09:30–11:30，11:30 后切全天；画的是上一交易日时按全天），`axis` 画法下早盘两个端点刻度、11:30 后三个。**绘制本体是 `utils/tickerSparkline` 的 `paintTickerSparkline`，设置页 `SparklinePreview` 也用它** —— 各画一份会漂成「设置里看着对、实际不是那样」。尺寸/坐标只认 `SPARKLINE_*` 常量；缓存/在途请求/重试下限必须放 composable 的**模块作用域**（翻页会重建整批行）。透明背景由 `body.ticker-transparent` 控制，底板/圆角/阴影**一起**去掉；窗口在 `tauri.conf.json` 开了 `transparent: true`。
 - 详情面板高度必须是**确定值**（按视口 clamp），图表容器 `flex: 1` 填满剩余空间；`chart.css` 里**不要给图区写死高度** —— 1080p @150% 这类矮窗口会把副图顶出容器、被 `.main-content` 的 `overflow: hidden` 裁掉。详情与设置页用 `defineAsyncComponent` 懒加载；**StockDetail 与 IndexDetail 两个入口必须同时异步**，否则 klinecharts 会经静态链回到首屏。
 - Composables：`useTauriEvent`（生命周期包装）、`useTheme`、`useChart`（分时/K 线共用）、`useUpdateCheck`（交易时段抑制）。
@@ -236,7 +245,7 @@ K 线：蜡烛按 `compareRule: 'previous_close'`（红涨绿跌灰平），wick
 
 ### 官网（`website/`）
 
-独立静态站，发布在 <https://leaderxin.github.io/quant-desktop/>，不在 Vite 入口里、不参与 `npm run build`、不依赖 npm 包。应用内唯一入口是状态栏的 `SITE_URL`。
+独立静态站，发布在 <https://leaderxin.github.io/quant-desktop/>，不在 Vite 入口里、不参与 `npm run build`、不依赖 npm 包。fork 已移除应用内官网入口，状态栏只保留本仓库 GitHub 链接。
 
 改完跑 **`npm run site:assets`**（资源复制 + 引用校验 + 顶栏一致性校验 + sitemap 生成）。截图、配色、SEO、内容页与图片管线的具体约束见 [website/CLAUDE.md](website/CLAUDE.md)。
 

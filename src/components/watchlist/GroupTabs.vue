@@ -8,8 +8,14 @@ import { NDropdown } from 'naive-ui';
 import { useWatchlistStore } from '@/stores/watchlist';
 import { GROUP_NAME_MAX_LEN } from '@/utils/prefs';
 import { computeGroupRemovalImpact, type GroupRemovalImpact } from '@/utils/watchGroups';
-import { moveByStep } from '@/utils/dragSort';
-import { ChevronLeft, ChevronRight, Plus } from '@lucide/vue';
+import { moveByStep, moveItem } from '@/utils/dragSort';
+import {
+  LONG_PRESS_MS,
+  exceedsPressTolerance,
+  horizontalAutoScrollDelta,
+  resolveHorizontalDrop,
+} from '@/utils/longPressDrag';
+import { ChevronLeft, ChevronRight, GripVertical, Plus } from '@lucide/vue';
 import DeleteGroupDialog from './DeleteGroupDialog.vue';
 import type { WatchGroup, WatchItem } from '@/types';
 
@@ -103,6 +109,7 @@ const showCtx = ref(false);
 
 function handleContextMenu(e: MouseEvent, g: WatchGroup) {
   e.preventDefault();
+  if (tabPress || tabDrag.value || tabReorderPending.value) return;
   // 夹到视口内，靠右/靠下的标签右键时菜单不会跑到屏幕外
   ctxX.value = Math.min(e.clientX, window.innerWidth - 150);
   ctxY.value = Math.min(e.clientY, window.innerHeight - 160);
@@ -306,6 +313,7 @@ function scrollTabs(direction: -1 | 1) {
 }
 
 function handleTabsWheel(e: WheelEvent) {
+  if (tabPress || tabDrag.value) return;
   const el = tabsViewport.value;
   if (!el) return;
   // 没溢出、或已经滚到这一侧的尽头时，把滚轮交还给外层，不要吞掉滚动
@@ -323,7 +331,361 @@ function handleTabsWheel(e: WheelEvent) {
   startWheelGlide(el, delta);
 }
 
+// ── 长按横向拖动：调整分组标签顺序（只改分组 sort_order，不切当前分组） ──
+
+interface TabPress {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  fromIndex: number;
+  groupId: number;
+  tabEl: HTMLButtonElement;
+}
+
+interface TabDragState {
+  pointerId: number;
+  fromIndex: number;
+  group: WatchGroup;
+  tabEl: HTMLButtonElement;
+  pointerX: number;
+  ghostTop: number;
+  ghostWidth: number;
+  grabOffsetX: number;
+  targetIndex: number | null;
+  indicatorLeft: number | null;
+  indicatorTop: number;
+  indicatorHeight: number;
+}
+
+const tabDrag = ref<TabDragState | null>(null);
+const tabReorderPending = ref(false);
+let tabPress: TabPress | null = null;
+let tabPressTimer: number | null = null;
+let tabAutoScrollRaf: number | null = null;
+let suppressTabClick = false;
+let suppressTabClickTimer: number | null = null;
+let suppressedTabClickPointerId: number | null = null;
+
+function clearTabPressTimer() {
+  if (tabPressTimer !== null) {
+    window.clearTimeout(tabPressTimer);
+    tabPressTimer = null;
+  }
+}
+
+function clearSuppressTabClick() {
+  suppressTabClick = false;
+  suppressedTabClickPointerId = null;
+  if (suppressTabClickTimer !== null) {
+    window.clearTimeout(suppressTabClickTimer);
+    suppressTabClickTimer = null;
+  }
+}
+
+function armSuppressTabClick(ms = 160) {
+  suppressTabClick = true;
+  suppressedTabClickPointerId = null;
+  if (suppressTabClickTimer !== null) window.clearTimeout(suppressTabClickTimer);
+  suppressTabClickTimer = window.setTimeout(() => {
+    suppressTabClick = false;
+    suppressTabClickTimer = null;
+  }, ms);
+}
+
+function consumeSuppressedTabClick(): boolean {
+  if (!suppressTabClick) return false;
+  clearSuppressTabClick();
+  return true;
+}
+
+/** 取消拖动（Esc）但指针还按着：等它的 pointerup 后再放行点击，避免取消后误切分组。 */
+function holdSuppressTabClick(pointerId: number) {
+  suppressTabClick = true;
+  suppressedTabClickPointerId = pointerId;
+  if (suppressTabClickTimer !== null) {
+    window.clearTimeout(suppressTabClickTimer);
+    suppressTabClickTimer = null;
+  }
+}
+
+function selectGroup(g: WatchGroup) {
+  if (consumeSuppressedTabClick()) return;
+  if (tabPress || tabDrag.value || tabReorderPending.value) return;
+  watchlist.activeGroupId = g.id;
+}
+
+function setTabDragCursor(active: boolean) {
+  document.body.style.cursor = active ? 'grabbing' : '';
+  document.body.style.userSelect = active ? 'none' : '';
+}
+
+function releaseTabCapture(el: HTMLElement | null, pointerId: number) {
+  if (!el) return;
+  try {
+    if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId);
+  } catch {
+    // 指针已释放或元素已卸载时忽略
+  }
+}
+
+function clearTabPress(releaseCapture = false) {
+  clearTabPressTimer();
+  const press = tabPress;
+  tabPress = null;
+  if (releaseCapture && press) releaseTabCapture(press.tabEl, press.pointerId);
+}
+
+function getTabEls(): HTMLButtonElement[] {
+  const viewport = tabsViewport.value;
+  if (!viewport) return [];
+  return Array.from(viewport.querySelectorAll<HTMLButtonElement>('.group-tab:not(.editing)'));
+}
+
+function updateTabDragPosition(clientX: number) {
+  const drag = tabDrag.value;
+  if (!drag) return;
+  drag.pointerX = clientX;
+  const spans = getTabEls().map((el) => {
+    const r = el.getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+  });
+  const placement = resolveHorizontalDrop(drag.fromIndex, spans, clientX);
+  drag.targetIndex = placement?.target ?? null;
+  if (placement && placement.target !== drag.fromIndex) {
+    const target = spans[placement.over];
+    drag.indicatorLeft = (placement.after ? target.right : target.left) - 1;
+    const lineHeight = 20;
+    drag.indicatorTop = target.top + (target.bottom - target.top - lineHeight) / 2;
+    drag.indicatorHeight = lineHeight;
+  } else {
+    drag.indicatorLeft = null;
+  }
+}
+
+function stopTabAutoScroll() {
+  if (tabAutoScrollRaf !== null) {
+    window.cancelAnimationFrame(tabAutoScrollRaf);
+    tabAutoScrollRaf = null;
+  }
+}
+
+function startTabAutoScroll() {
+  stopTabAutoScroll();
+  const tick = () => {
+    const drag = tabDrag.value;
+    if (!drag) {
+      tabAutoScrollRaf = null;
+      return;
+    }
+    const viewport = tabsViewport.value;
+    if (viewport && viewport.scrollWidth > viewport.clientWidth + 1) {
+      const bounds = viewport.getBoundingClientRect();
+      const delta = horizontalAutoScrollDelta(drag.pointerX, {
+        left: bounds.left,
+        right: bounds.right,
+      });
+      if (delta !== 0) {
+        const before = viewport.scrollLeft;
+        const max = Math.max(0, viewport.scrollWidth - viewport.clientWidth);
+        viewport.scrollLeft = Math.max(0, Math.min(max, before + delta));
+        if (viewport.scrollLeft !== before) {
+          updateTabDragPosition(drag.pointerX);
+          updateScrollHints();
+        }
+      }
+    }
+    tabAutoScrollRaf = window.requestAnimationFrame(tick);
+  };
+  tabAutoScrollRaf = window.requestAnimationFrame(tick);
+}
+
+function activateTabDrag(press: TabPress) {
+  if (tabPress !== press) return;
+  tabPressTimer = null;
+  if (tabReorderPending.value || tabDrag.value) {
+    clearTabPress(true);
+    return;
+  }
+  const idx = watchlist.groups.findIndex((g) => g.id === press.groupId);
+  const group = idx >= 0 ? watchlist.groups[idx] : null;
+  if (!group || idx !== press.fromIndex) {
+    clearTabPress(true);
+    return;
+  }
+  const rect = press.tabEl.getBoundingClientRect();
+  const ghostHeight = 28;
+  tabPress = null;
+  suppressTabClick = true;
+  tabDrag.value = {
+    pointerId: press.pointerId,
+    fromIndex: idx,
+    group,
+    tabEl: press.tabEl,
+    pointerX: press.startX,
+    ghostTop: rect.top + (rect.height - ghostHeight) / 2,
+    ghostWidth: rect.width + 18,
+    grabOffsetX: Math.min(rect.width, Math.max(0, press.startX - rect.left)),
+    targetIndex: idx,
+    indicatorLeft: null,
+    indicatorTop: rect.top + (rect.height - 20) / 2,
+    indicatorHeight: 20,
+  };
+  updateTabDragPosition(press.startX);
+  setTabDragCursor(true);
+  startTabAutoScroll();
+}
+
+function handleTabPointerDown(e: PointerEvent, g: WatchGroup) {
+  if (e.button !== 0) return;
+  if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+  if (editing.value || tabPress || tabDrag.value || tabReorderPending.value) return;
+  if (watchlist.groups.length <= 1) return;
+  const idx = watchlist.groups.findIndex((group) => group.id === g.id);
+  if (idx < 0) return;
+  const tabEl = e.currentTarget as HTMLButtonElement | null;
+  if (!tabEl) return;
+  try {
+    tabEl.setPointerCapture(e.pointerId);
+  } catch {
+    // 合成事件或测试环境无活动指针时忽略；window 仍负责收尾
+  }
+  const press: TabPress = {
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+    fromIndex: idx,
+    groupId: g.id,
+    tabEl,
+  };
+  tabPress = press;
+  clearTabPressTimer();
+  tabPressTimer = window.setTimeout(() => activateTabDrag(press), LONG_PRESS_MS);
+}
+
+function handleTabWindowPointerMove(e: PointerEvent) {
+  const press = tabPress;
+  if (press && e.pointerId === press.pointerId) {
+    if (exceedsPressTolerance(press.startX, press.startY, e.clientX, e.clientY)) {
+      clearTabPress(true);
+    }
+    return;
+  }
+  const drag = tabDrag.value;
+  if (drag && e.pointerId === drag.pointerId) {
+    e.preventDefault();
+    updateTabDragPosition(e.clientX);
+  }
+}
+
+async function commitTabReorder(from: number, to: number) {
+  if (to === from || tabReorderPending.value) return;
+  const ids = watchlist.groups.map((g) => g.id);
+  if (from < 0 || from >= ids.length || to < 0 || to >= ids.length) return;
+  const next = moveItem(ids, from, to);
+  if (next.every((id, i) => id === ids[i])) return;
+  tabReorderPending.value = true;
+  try {
+    await watchlist.reorderGroups(next);
+  } finally {
+    tabReorderPending.value = false;
+  }
+}
+
+function finishTabDrag(clientX: number) {
+  const drag = tabDrag.value;
+  if (!drag) return;
+  updateTabDragPosition(clientX);
+  const from = drag.fromIndex;
+  const to = drag.targetIndex;
+  tabDrag.value = null;
+  stopTabAutoScroll();
+  setTabDragCursor(false);
+  releaseTabCapture(drag.tabEl, drag.pointerId);
+  armSuppressTabClick();
+  if (to === null || to === from) return;
+  void commitTabReorder(from, to);
+}
+
+function handleTabWindowPointerUp(e: PointerEvent) {
+  if (suppressedTabClickPointerId !== null && e.pointerId === suppressedTabClickPointerId) {
+    e.preventDefault();
+    armSuppressTabClick(140);
+    return;
+  }
+  const press = tabPress;
+  if (press && e.pointerId === press.pointerId) {
+    clearTabPress(true);
+    return;
+  }
+  const drag = tabDrag.value;
+  if (drag && e.pointerId === drag.pointerId) {
+    e.preventDefault();
+    finishTabDrag(e.clientX);
+  }
+}
+
+function cancelTabDrag(suppressAfter = true, waitForPointerUp = false) {
+  if (tabPress) {
+    const pointerId = tabPress.pointerId;
+    clearTabPress(true);
+    if (suppressAfter) {
+      if (waitForPointerUp) holdSuppressTabClick(pointerId);
+      else armSuppressTabClick(200);
+    }
+  }
+  const drag = tabDrag.value;
+  if (!drag) return;
+  tabDrag.value = null;
+  stopTabAutoScroll();
+  setTabDragCursor(false);
+  releaseTabCapture(drag.tabEl, drag.pointerId);
+  if (suppressAfter) {
+    if (waitForPointerUp) holdSuppressTabClick(drag.pointerId);
+    else armSuppressTabClick(200);
+  }
+  else clearSuppressTabClick();
+}
+
+function handleTabWindowPointerCancel(e: PointerEvent) {
+  if (suppressedTabClickPointerId !== null && e.pointerId === suppressedTabClickPointerId) {
+    clearSuppressTabClick();
+    return;
+  }
+  if (tabPress && e.pointerId === tabPress.pointerId) {
+    clearTabPress(true);
+    return;
+  }
+  if (tabDrag.value && e.pointerId === tabDrag.value.pointerId) {
+    cancelTabDrag(false);
+  }
+}
+
+function handleTabWindowKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && (tabPress || tabDrag.value)) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    cancelTabDrag(true, true);
+  }
+}
+
+function handleTabWindowBlur() {
+  cancelTabDrag(true, false);
+}
+
+function isTabDragSource(g: WatchGroup): boolean {
+  const drag = tabDrag.value;
+  if (!drag) return false;
+  const idx = watchlist.groups.findIndex((group) => group.id === g.id);
+  return idx >= 0 && idx === drag.fromIndex;
+}
+
 onMounted(async () => {
+  window.addEventListener('pointermove', handleTabWindowPointerMove);
+  window.addEventListener('pointerup', handleTabWindowPointerUp);
+  window.addEventListener('pointercancel', handleTabWindowPointerCancel);
+  // 捕获阶段吃掉取消拖动的 Esc，不冒泡到详情页的 Esc 关闭监听。
+  window.addEventListener('keydown', handleTabWindowKeydown, true);
+  window.addEventListener('blur', handleTabWindowBlur);
   await nextTick();
   updateScrollHints();
   scrollActiveIntoView('auto');
@@ -334,6 +696,13 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener('pointermove', handleTabWindowPointerMove);
+  window.removeEventListener('pointerup', handleTabWindowPointerUp);
+  window.removeEventListener('pointercancel', handleTabWindowPointerCancel);
+  window.removeEventListener('keydown', handleTabWindowKeydown, true);
+  window.removeEventListener('blur', handleTabWindowBlur);
+  cancelTabDrag(false);
+  clearSuppressTabClick();
   hintObserver?.disconnect();
   hintObserver = null;
   stopWheelGlide();
@@ -353,7 +722,7 @@ watch(
 </script>
 
 <template>
-  <div class="group-tabs-wrap">
+  <div class="group-tabs-wrap" :class="{ 'is-tab-dragging': !!tabDrag }">
     <div class="group-tabs-row">
       <div class="group-tabs-scroller">
         <div
@@ -388,9 +757,10 @@ watch(
                 type="button"
                 role="tab"
                 :aria-selected="watchlist.activeGroupId === g.id"
-                :class="{ active: watchlist.activeGroupId === g.id }"
+                :class="[{ active: watchlist.activeGroupId === g.id, 'tab-drag-source': isTabDragSource(g) }]"
                 :title="`${g.name}（双击重命名，右键更多操作）`"
-                @click="watchlist.activeGroupId = g.id"
+                @pointerdown="handleTabPointerDown($event, g)"
+                @click="selectGroup(g)"
                 @dblclick="startRename(g)"
                 @contextmenu="handleContextMenu($event, g)"
               >
@@ -437,9 +807,16 @@ watch(
           @blur="commitEdit"
         />
       </div>
-      <button v-else class="group-add" type="button" @click="startCreate">
+      <button
+        v-else
+        class="group-add"
+        type="button"
+        aria-label="新建分组"
+        title="新建分组"
+        @click="startCreate"
+      >
         <Plus :size="11" aria-hidden="true" />
-        新建分组
+        <span class="group-add-label">新建分组</span>
       </button>
     </div>
 
@@ -464,25 +841,108 @@ watch(
       @close="closeDeleteDialog"
       @confirm="confirmDelete"
     />
+
+    <Teleport to="body">
+      <div
+        v-if="tabDrag"
+        class="tab-drag-ghost"
+        :style="{
+          left: `${tabDrag.pointerX - tabDrag.grabOffsetX}px`,
+          top: `${tabDrag.ghostTop}px`,
+          width: `${tabDrag.ghostWidth}px`,
+        }"
+        aria-hidden="true"
+      >
+        <GripVertical :size="12" class="tab-drag-ghost-grip" />
+        <span class="tab-drag-ghost-name">{{ tabDrag.group.name }}</span>
+        <span class="tab-drag-ghost-cnt tabular-nums">{{ tabDrag.group.watch_ids.length }}</span>
+      </div>
+      <div
+        v-if="tabDrag && tabDrag.indicatorLeft !== null"
+        class="tab-drag-drop-line"
+        :style="{
+          left: `${tabDrag.indicatorLeft}px`,
+          top: `${tabDrag.indicatorTop}px`,
+          height: `${tabDrag.indicatorHeight}px`,
+        }"
+        aria-hidden="true"
+      ></div>
+    </Teleport>
   </div>
 </template>
 
 <style scoped>
 .group-tabs-wrap {
+  position: relative;
   min-width: 0;
   flex: 1;
+}
+.group-tabs-wrap.is-tab-dragging {
+  cursor: grabbing;
+}
+
+/* 长按拖动浮层：Teleport 到 body，避免被标签视口的 overflow 裁切 */
+.tab-drag-ghost {
+  position: fixed;
+  z-index: 4000;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--color-border-2);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-2);
+  color: var(--color-text-primary);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.42);
+  pointer-events: none;
+  user-select: none;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+.tab-drag-ghost-grip {
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+}
+.tab-drag-ghost-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tab-drag-ghost-cnt {
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 400;
+}
+.tab-drag-drop-line {
+  position: fixed;
+  z-index: 4001;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--color-text-primary);
+  pointer-events: none;
 }
 .group-tabs-row {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 8px;
+  height: 100%;
 }
 .group-tabs-scroller {
   position: relative;
   flex: 1;
   min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: stretch;
 }
 .group-tabs-viewport {
+  height: 100%;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -527,11 +987,11 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   padding: 0;
   border: 1px solid var(--color-border-1);
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-sm);
   background: var(--color-surface-2);
   color: var(--color-text-secondary);
   cursor: pointer;
@@ -546,8 +1006,9 @@ watch(
   right: 0;
 }
 .tabs-scroll-btn:hover {
-  color: var(--color-accent);
-  border-color: var(--color-accent);
+  color: var(--color-text-primary);
+  border-color: var(--color-border-2);
+  background: var(--color-surface-3);
 }
 .tabs-scroll-btn:focus-visible {
   outline: 2px solid var(--color-accent);
@@ -556,8 +1017,9 @@ watch(
 
 .group-tabs {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   gap: 2px;
+  height: 100%;
   /* 明确让行宽等于内容宽：scrollWidth 才稳定包含溢出的标签 */
   width: max-content;
 }
@@ -566,88 +1028,107 @@ watch(
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 10px;
+  gap: 4px;
+  height: 100%;
+  padding: 0 8px;
   flex-shrink: 0;
   border: none;
   border-bottom: 2px solid transparent;
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  border-radius: 0;
   background: transparent;
   color: var(--color-text-tertiary);
   font-family: var(--font-sans);
-  font-size: var(--text-sm);
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
   transition: color var(--transition-fast), background var(--transition-fast);
 }
 .group-tab:hover {
-  background: var(--color-bg-elevated);
   color: var(--color-text-secondary);
 }
-/* 当前分组用下划线 + 文字色，不只靠颜色 */
+/* 当前分组：中性亮字 + 底部 2px 实线（不只靠颜色） */
 .group-tab.active {
-  color: var(--color-accent);
-  font-weight: var(--font-weight-medium);
-  border-bottom-color: var(--color-accent);
+  color: var(--color-text-primary);
+  font-weight: 600;
+  border-bottom-color: var(--color-text-primary);
 }
 .group-tab:focus-visible {
   outline: 2px solid var(--color-accent);
   outline-offset: -2px;
 }
 .group-tab .cnt {
-  min-width: 18px;
-  height: 15px;
-  padding: 0 5px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-2);
+  min-width: 0;
+  height: auto;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--color-text-tertiary);
   font-family: var(--font-mono);
   font-size: 10px;
-  line-height: 15px;
+  font-weight: 400;
+  line-height: 1;
   text-align: center;
 }
 .group-tab.active .cnt {
-  background: var(--color-accent-dim);
-  color: var(--color-accent);
+  background: transparent;
+  color: var(--color-text-secondary);
+}
+.group-tab.tab-drag-source {
+  opacity: 0.32;
+}
+.group-tab.tab-drag-source .cnt {
+  color: var(--color-text-tertiary);
 }
 
 .group-tab.editing {
   padding: 0;
-  border-bottom-color: var(--color-accent);
+  border-bottom-color: transparent;
+  align-self: center;
 }
 .group-input {
   width: 92px;
-  height: 28px;
+  height: 24px;
   padding: 0 6px;
   border: 1px solid var(--color-accent);
   border-radius: var(--radius-sm);
   background: var(--color-surface-0);
   color: var(--color-text-primary);
   font-family: var(--font-sans);
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
   outline: none;
 }
 
 .group-add {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  height: 26px;
-  padding: 0 8px;
+  justify-content: center;
+  gap: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   flex-shrink: 0;
-  border: 1px dashed var(--color-border-1);
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-tertiary);
   font-family: var(--font-sans);
-  font-size: var(--text-xs);
+  font-size: 11px;
   cursor: pointer;
   transition: color var(--transition-fast), border-color var(--transition-fast);
 }
+.group-add-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 .group-add:hover {
-  border-color: var(--color-accent);
-  color: var(--color-accent);
+  border-color: var(--color-border-1);
+  background: var(--color-surface-2);
+  color: var(--color-text-primary);
 }
 .group-add:focus-visible {
   outline: 2px solid var(--color-accent);
@@ -655,8 +1136,17 @@ watch(
 }
 
 .edit-error {
-  margin: 2px 0 0;
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 20;
+  margin: 0;
+  padding: 3px 8px;
+  border: 1px solid var(--color-error-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-1);
   font-size: 11px;
   color: var(--color-warning);
+  white-space: nowrap;
 }
 </style>

@@ -6,8 +6,10 @@ import { save } from '@tauri-apps/plugin-dialog';
 import type { ImportEntry, ImportRowResult } from '@/types';
 import { useWatchlistStore } from '@/stores/watchlist';
 import { decodeCsv, mapWatchlistRows, parseWatchlistCsv, type CsvImportRow } from '@/utils/csv';
+import { parsePastedWatchlist } from '@/utils/watchlistText';
+import { collapseDuplicateImportResults } from '@/utils/importResults';
 import { formatCode } from '@/utils/format';
-import { Check, CircleAlert, Download, FileUp, Minus } from '@lucide/vue';
+import { Check, CircleAlert, ClipboardPaste, Download, FileUp, Minus, X } from '@lucide/vue';
 import GroupPicker from './GroupPicker.vue';
 
 /** 与后端 `MAX_IMPORT_ROWS` 一致：前端先拦一道，省得传上去再被打回来 */
@@ -20,16 +22,34 @@ const watchlist = useWatchlistStore();
 
 const targetGroupIds = ref<number[]>([watchlist.activeGroupId]);
 const fileInput = ref<HTMLInputElement | null>(null);
-const dropzone = ref<HTMLButtonElement | null>(null);
+const pasteInput = ref<HTMLTextAreaElement | null>(null);
 
 const fileName = ref('');
-const rows = ref<CsvImportRow[]>([]);
-const skipped = ref(0);
+const pasteText = ref('');
+const fileRows = ref<CsvImportRow[]>([]);
+const submittedRows = ref<CsvImportRow[]>([]);
+const fileSkipped = ref(0);
 const parseError = ref('');
 const dragging = ref(false);
 const importing = ref(false);
 const results = ref<ImportRowResult[]>([]);
 const templatePath = ref('');
+
+const pasted = computed(() => parsePastedWatchlist(pasteText.value));
+/** 粘贴文本优先；文本框为空时才看最近选择的文件。 */
+const rows = computed<CsvImportRow[]>(() =>
+  pasteText.value.trim() ? pasted.value.rows : fileRows.value,
+);
+const skipped = computed(() => (pasteText.value.trim() ? pasted.value.skipped : fileSkipped.value));
+const pasteTooMany = computed(() =>
+  !!pasteText.value.trim() && pasted.value.rows.length > MAX_ROWS,
+);
+const inputError = computed(() =>
+  parseError.value
+  || (pasteTooMany.value
+    ? `一次最多导入 ${MAX_ROWS} 条，当前 ${pasted.value.rows.length} 条，请删减后再试`
+    : ''),
+);
 
 const counts = computed(() => {
   const c = { added: 0, exists: 0, failed: 0 };
@@ -37,14 +57,21 @@ const counts = computed(() => {
   return c;
 });
 
-const canImport = computed(() => rows.value.length > 0 && !importing.value);
+const canImport = computed(() =>
+  rows.value.length > 0
+  && rows.value.length <= MAX_ROWS
+  && !parseError.value
+  && !importing.value,
+);
 /** 导入完成后同一个文件不该再点一次「开始导入」—— 换文件会清空结果。 */
 const done = computed(() => results.value.length > 0);
 
 function reset() {
   fileName.value = '';
-  rows.value = [];
-  skipped.value = 0;
+  pasteText.value = '';
+  fileRows.value = [];
+  submittedRows.value = [];
+  fileSkipped.value = 0;
   parseError.value = '';
   dragging.value = false;
   importing.value = false;
@@ -65,7 +92,7 @@ watch(() => props.show, async (visible) => {
   if (!visible) return;
   reset();
   await nextTick();
-  dropzone.value?.focus();
+  pasteInput.value?.focus();
 });
 
 function close() {
@@ -90,12 +117,17 @@ async function downloadTemplate() {
 }
 
 function pickFile() {
+  if (importing.value || done.value) return;
   fileInput.value?.click();
 }
 
 async function readFile(file: File) {
   parseError.value = '';
   results.value = [];
+  submittedRows.value = [];
+  pasteText.value = '';
+  fileRows.value = [];
+  fileSkipped.value = 0;
   fileName.value = file.name;
   try {
     const buffer = await file.arrayBuffer();
@@ -111,19 +143,19 @@ async function readFile(file: File) {
       : parseWatchlistCsv(decodeCsv(buffer));
 
     if (parsed.rows.length === 0) {
-      rows.value = [];
+      fileRows.value = [];
       parseError.value = '这个文件里没有可导入的行 —— 需要「代码」或「名称」列';
       return;
     }
     if (parsed.rows.length > MAX_ROWS) {
-      rows.value = [];
+      fileRows.value = [];
       parseError.value = `一次最多导入 ${MAX_ROWS} 条，当前 ${parsed.rows.length} 条，请拆分文件后再试`;
       return;
     }
-    rows.value = parsed.rows;
-    skipped.value = parsed.skipped;
+    fileRows.value = parsed.rows;
+    fileSkipped.value = parsed.skipped;
   } catch (e) {
-    rows.value = [];
+    fileRows.value = [];
     parseError.value = `读取文件失败: ${e}`;
     console.error('[ImportWatchlistDialog] read file failed:', e);
   }
@@ -139,8 +171,29 @@ function onFileChange(e: Event) {
 
 function onDrop(e: DragEvent) {
   dragging.value = false;
+  if (importing.value || done.value) return;
   const file = e.dataTransfer?.files?.[0];
   if (file) void readFile(file);
+}
+
+/** 用户开始编辑粘贴文本时，放弃之前的文件来源，避免两套输入同时生效。 */
+function onPasteInput() {
+  fileRows.value = [];
+  fileSkipped.value = 0;
+  fileName.value = '';
+  submittedRows.value = [];
+  parseError.value = '';
+  results.value = [];
+  templatePath.value = '';
+}
+
+function clearPaste() {
+  if (importing.value || done.value) return;
+  pasteText.value = '';
+  parseError.value = '';
+  results.value = [];
+  submittedRows.value = [];
+  pasteInput.value?.focus();
 }
 
 async function doImport() {
@@ -148,11 +201,16 @@ async function doImport() {
   importing.value = true;
   parseError.value = '';
   try {
-    const entries: ImportEntry[] = rows.value.map((r) => ({ code: r.code, name: r.name }));
-    results.value = await invoke<ImportRowResult[]>('import_watchlist', {
+    const sourceRows = rows.value.slice();
+    submittedRows.value = sourceRows;
+    const entries: ImportEntry[] = sourceRows.map((r) => ({ code: r.code, name: r.name }));
+    const rawResults = await invoke<ImportRowResult[]>('import_watchlist', {
       entries,
       groupIds: targetGroupIds.value,
     });
+    // 同一只股票在粘贴文本里可能同时以代码、名称出现两次（分处两行）；
+    // 解析阶段不联网查字典，落库后按结果归并重复项，避免把重复写入报成两条新增。
+    results.value = collapseDuplicateImportResults(rawResults);
     // 后端只发一次 watchlist-changed；主窗口这边重拉一次快照即可
     await watchlist.fetchWatchlist();
   } catch (e) {
@@ -165,7 +223,7 @@ async function doImport() {
 
 /** 后端只知道提交顺序，展示时换回文件里的物理行号 */
 function fileLineOf(result: ImportRowResult): number {
-  return rows.value[result.line - 1]?.line ?? result.line;
+  return submittedRows.value[result.line - 1]?.line ?? result.line;
 }
 
 function statusText(r: ImportRowResult): string {
@@ -208,39 +266,97 @@ function rowTitle(r: ImportRowResult): string {
           />
         </section>
 
-        <!-- 2 文件 -->
+        <!-- 2 粘贴文本（主入口）或表格文件（辅助入口） -->
         <section class="block">
-          <h3 class="block-title"><span class="step">2</span>选择 CSV 文件</h3>
+          <h3 class="block-title"><span class="step">2</span>粘贴股票代码或名称</h3>
 
-          <div class="template-row">
-            <button type="button" class="link-btn" @click="downloadTemplate">
-              <Download :size="14" aria-hidden="true" />
-              下载模板
-            </button>
-            <span class="template-hint">
-              两列：代码、名称；填一个即可。代码带不带 sh / sz 前缀都行
-            </span>
-          </div>
-
-          <button
-            ref="dropzone"
-            type="button"
-            class="dropzone"
-            :class="{ 'is-dragging': dragging, 'has-file': rows.length > 0 }"
-            @click="pickFile"
+          <div
+            class="paste-wrap"
+            :class="{ 'is-dragging': dragging, 'is-disabled': importing || done }"
             @dragover.prevent="dragging = true"
             @dragleave="dragging = false"
             @drop.prevent="onDrop"
           >
-            <FileUp :size="18" aria-hidden="true" class="dropzone-icon" />
-            <span class="dropzone-main">{{ fileName || '点击选择或拖入表格文件' }}</span>
-            <span class="dropzone-sub">
-              <template v-if="rows.length > 0">
-                {{ rows.length }} 条待导入<template v-if="skipped > 0">，跳过 {{ skipped }} 行空行</template>
-              </template>
-              <template v-else>支持 .xlsx / .xls / .csv（UTF-8 或 GBK），一次最多 {{ MAX_ROWS }} 条</template>
+            <ClipboardPaste :size="15" aria-hidden="true" class="paste-icon" />
+            <textarea
+              ref="pasteInput"
+              v-model="pasteText"
+              class="paste-area"
+              rows="5"
+              spellcheck="false"
+              autocomplete="off"
+              aria-label="粘贴股票代码或名称"
+              placeholder="在这里粘贴股票代码或名称，例如：&#10;600519 贵州茅台&#10;300750&#10;宁德时代"
+              :readonly="importing || done"
+              @input="onPasteInput"
+            ></textarea>
+            <button
+              v-if="pasteText && !importing && !done"
+              type="button"
+              class="paste-clear"
+              title="清空粘贴内容"
+              aria-label="清空粘贴内容"
+              @click="clearPaste"
+            >
+              <X :size="13" aria-hidden="true" />
+            </button>
+          </div>
+          <p class="paste-hint">
+            每行一条，也可用空格、逗号、顿号、分号分隔；可粘贴带代码的聊天记录或表格行。
+            支持「600519 贵州茅台」「贵州茅台（600519）」以及带 sh / sz / bj 前后缀的代码。
+            单独的股票名称请用标点/空格隔开或每行一条。
+          </p>
+
+          <div v-if="rows.length > 0" class="recognition" role="status" aria-live="polite">
+            <div class="recognition-head">
+              <span class="recognition-title">
+                已识别 <strong class="tabular-nums">{{ rows.length }}</strong> 条
+                <template v-if="skipped > 0"> · 跳过 {{ skipped }} 行</template>
+                <template v-if="pasteText.trim() && pasted.duplicates > 0">
+                  · 合并重复 {{ pasted.duplicates }} 条
+                </template>
+              </span>
+              <span v-if="fileName" class="file-chip" :title="fileName">
+                <FileUp :size="11" aria-hidden="true" />
+                {{ fileName }}
+              </span>
+            </div>
+            <ul class="paste-preview" aria-label="识别结果预览">
+              <li v-for="(row, idx) in rows.slice(0, 6)" :key="`${idx}:${row.code}:${row.name}`" class="preview-item">
+                <span v-if="row.code" class="preview-code tabular-nums">{{ row.code }}</span>
+                <span v-if="row.name" class="preview-name">{{ row.name }}</span>
+                <span v-if="!row.code && !row.name" class="preview-name">--</span>
+              </li>
+              <li v-if="rows.length > 6" class="preview-more">+{{ rows.length - 6 }} 条</li>
+            </ul>
+          </div>
+          <p v-else-if="pasteText.trim() && !inputError" class="paste-empty">
+            暂未识别到股票代码或名称，请检查粘贴内容。
+          </p>
+
+          <div class="file-fallback">
+            <button
+              type="button"
+              class="link-btn"
+              :disabled="importing || done"
+              @click="pickFile"
+            >
+              <FileUp :size="14" aria-hidden="true" />
+              选择 CSV / Excel 文件
+            </button>
+            <button
+              type="button"
+              class="link-btn"
+              :disabled="importing"
+              @click="downloadTemplate"
+            >
+              <Download :size="14" aria-hidden="true" />
+              下载模板
+            </button>
+            <span class="template-hint">
+              也可直接拖入文件；.xlsx / .xls / .csv（UTF-8 或 GBK），一次最多 {{ MAX_ROWS }} 条
             </span>
-          </button>
+          </div>
           <input
             ref="fileInput"
             class="file-input"
@@ -251,9 +367,9 @@ function rowTitle(r: ImportRowResult): string {
             @change="onFileChange"
           />
 
-          <p v-if="parseError" class="error" role="alert">
+          <p v-if="inputError" class="error" role="alert">
             <CircleAlert :size="14" aria-hidden="true" class="error-icon" />
-            <span>{{ parseError }}</span>
+            <span>{{ inputError }}</span>
           </p>
           <p v-if="templatePath" class="template-path">
             模板已保存到 {{ templatePath }}
@@ -349,17 +465,12 @@ function rowTitle(r: ImportRowResult): string {
   font-family: var(--font-mono);
 }
 
-.template-row {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  flex-wrap: wrap;
-}
 .link-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 0;
+  height: 24px;
+  padding: 0 2px;
   border: none;
   background: none;
   color: var(--color-accent);
@@ -369,6 +480,11 @@ function rowTitle(r: ImportRowResult): string {
 }
 .link-btn:hover {
   text-decoration: underline;
+}
+.link-btn:disabled {
+  opacity: 0.42;
+  text-decoration: none;
+  cursor: not-allowed;
 }
 .link-btn:focus-visible {
   outline: 2px solid var(--color-accent);
@@ -381,49 +497,187 @@ function rowTitle(r: ImportRowResult): string {
   line-height: 1.5;
 }
 
-/* 拖放区做成一个按钮：它只做一件事（选文件），键盘与读屏都按按钮处理 */
-.dropzone {
+.paste-wrap {
+  position: relative;
   display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: var(--space-4);
+  align-items: flex-start;
+  gap: 8px;
+  min-height: 112px;
+  padding: 8px 10px;
   border: 1px dashed var(--color-border-1);
   border-radius: var(--radius-md);
-  background: var(--color-surface-1);
-  color: var(--color-text-secondary);
-  font-family: var(--font-sans);
-  cursor: pointer;
-  text-align: center;
-  transition: border-color var(--transition-fast), background var(--transition-fast);
+  background: var(--color-surface-0);
+  transition: border-color var(--transition-fast), background var(--transition-fast),
+    box-shadow var(--transition-fast);
 }
-.dropzone:hover,
-.dropzone.is-dragging {
+.paste-wrap:focus-within {
+  border-color: var(--color-accent);
+  border-style: solid;
+  box-shadow: 0 0 0 2px var(--color-accent-dim);
+}
+.paste-wrap.is-dragging {
+  border-style: solid;
   border-color: var(--color-accent);
   background: var(--color-accent-dim);
 }
-.dropzone:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
+.paste-wrap.is-disabled {
+  background: var(--color-surface-1);
+  opacity: 0.78;
 }
-.dropzone.has-file {
-  border-style: solid;
-}
-.dropzone-icon {
+.paste-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
   color: var(--color-text-tertiary);
 }
-.dropzone-main {
-  font-size: var(--text-sm);
+.paste-area {
+  flex: 1;
+  min-width: 0;
+  min-height: 94px;
+  max-height: 220px;
+  padding: 0 22px 0 0;
+  border: none;
+  outline: none;
+  resize: vertical;
+  background: transparent;
   color: var(--color-text-primary);
-  max-width: 100%;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.paste-area::placeholder {
+  color: var(--color-text-tertiary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+}
+.paste-clear {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  transition: color var(--transition-fast), background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+.paste-clear:hover {
+  color: var(--color-text-primary);
+  border-color: var(--color-border-1);
+  background: var(--color-surface-2);
+}
+.paste-clear:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+.paste-hint {
+  margin: 0;
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  line-height: 1.6;
+}
+.paste-empty {
+  margin: 0;
+  padding: 6px 9px;
+  border: 1px dashed var(--color-border-0);
+  border-radius: var(--radius-sm);
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.recognition {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border: 1px solid var(--color-border-0);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-1);
+}
+.recognition-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.recognition-title {
+  min-width: 0;
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.recognition-title strong {
+  color: var(--color-text-primary);
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  max-width: 210px;
   overflow: hidden;
+  color: var(--color-text-tertiary);
+  font-size: 10.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.dropzone-sub {
-  font-size: 11px;
+.paste-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  max-height: 64px;
+  overflow-y: auto;
+  list-style: none;
+}
+.preview-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-height: 20px;
+  padding: 1px 6px;
+  border: 1px solid var(--color-border-0);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-0);
+  font-size: 10.5px;
+  line-height: 1.2;
+}
+.preview-code {
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.preview-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.preview-more {
+  padding: 1px 4px;
   color: var(--color-text-tertiary);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+}
+.file-fallback {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  flex-wrap: wrap;
 }
 .file-input {
   display: none;

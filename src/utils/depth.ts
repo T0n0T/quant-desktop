@@ -6,6 +6,12 @@ export interface DepthSlot {
   /** 档位标签：卖5..卖1 / 买1..买5 */
   label: string;
   level: Level | null;
+  /**
+   * 从盘口最靠近价差的一档累计到当前档的挂单量（手）。
+   * 可选字段：该档缺失时不写；卖侧从卖1向上累加、买侧从买1向下累加，
+   * 因此卖5→卖1 递减、买1→买5 递增，直接作为累计量柱的归一化依据。
+   */
+  cumulative?: number;
 }
 
 export interface OrderBookModel {
@@ -41,6 +47,23 @@ export function computeOrderBook(depth: Depth | null): OrderBookModel {
     label: `买${i + 1}`,
     level: rawBids[i] ?? null,
   }));
+
+  // 累计挂单量（按盘口深度方向）：卖盘从卖1向外累加到卖5，买盘从买1向外累加到买5。
+  // 缺失档位不参与累加也不写 cumulative（可选字段保持缺省）。
+  let askCumulative = 0;
+  for (let i = asks.length - 1; i >= 0; i--) {
+    const level = asks[i].level;
+    if (!level) continue;
+    askCumulative += Math.max(0, level.volume);
+    asks[i].cumulative = askCumulative;
+  }
+  let bidCumulative = 0;
+  for (let i = 0; i < bids.length; i++) {
+    const level = bids[i].level;
+    if (!level) continue;
+    bidCumulative += Math.max(0, level.volume);
+    bids[i].cumulative = bidCumulative;
+  }
 
   const totalAsk = askLevels.reduce((acc, l) => acc + (l ? Math.max(0, l.volume) : 0), 0);
   const totalBid = bids.reduce((acc, s) => acc + (s.level ? Math.max(0, s.level.volume) : 0), 0);

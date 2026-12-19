@@ -269,14 +269,12 @@ export function useMinuteChart(options: {
   /** 已装到图上的价格线颜色，避免 5s 刷新里价格方向没变也重设一次样式 */
   let installedLineColor = '';
 
-  /** 价格线颜色：高于昨收缴红、低于缴绿、持平中性灰；昨收/数据没到位时退回主题强调色 */
+  /**
+   * 分时主曲线：OKX 纯黑风格下统一使用高对比中性线（深色近白 / 浅色近黑），
+   * 红绿只留给成交量与盘口语义色，避免曲线随每笔涨跌频繁变色。
+   */
   function minuteLineColor(colors: ReturnType<typeof themeColors>): string {
-    const prev = prevCloseValue();
-    const last = klineData.value[klineData.value.length - 1];
-    if (prev <= 0 || !last || !Number.isFinite(last.close)) return colors.lineColor;
-    if (last.close > prev) return colors.up;
-    if (last.close < prev) return colors.down;
-    return colors.noChange;
+    return colors.lineColor;
   }
 
   /**
@@ -297,8 +295,8 @@ export function useMinuteChart(options: {
           lineColor: color,
           // 渐变方向与内置默认一致：offset 0 在底部、1 靠近曲线
           backgroundColor: [
-            { offset: 0, color: hexToRgba(color, 0.02) },
-            { offset: 1, color: hexToRgba(color, 0.18) },
+            { offset: 0, color: hexToRgba(color, 0.0) },
+            { offset: 1, color: hexToRgba(color, 0.12) },
           ],
         },
       },

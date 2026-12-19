@@ -13,6 +13,7 @@ import MarketDetailDialog from './MarketDetailDialog.vue';
 
 const market = useMarketStore();
 const detailOpen = ref(false);
+const rootRef = ref<HTMLElement | null>(null);
 
 const turnoverText = computed(() => formatAmount(market.overview?.turnover));
 /** 较昨日同期的增量：后端拿不到（盘前 / 休市 / 接口异常）时是 null，整块隐藏 */
@@ -42,6 +43,14 @@ const directionOptions: { key: MarketDirection; label: string }[] = [
   { key: 'up', label: '涨幅榜' },
   { key: 'down', label: '跌幅榜' },
 ];
+
+/** 收起态播报条里的行业领涨/领跌前三摘要（与展开榜单同一数据源）。 */
+const industryLeaders = computed(() =>
+  (market.overview?.industry ?? []).slice(0, 3),
+);
+const industrySummaryLabel = computed(() =>
+  market.direction === 'up' ? '行业领涨' : '行业领跌',
+);
 
 /** 涨跌配色:A股惯例红涨绿跌,持平为中性灰 —— 平盘不是涨,不能标红。 */
 function rowClass(pct: number) {
@@ -78,36 +87,52 @@ function openDetail() {
 
 onMounted(() => {
   void market.startRefresh();
+  // 快照面板是悬浮抽屉：点击任意外部区域或按 Esc 收起，避免遮住图表后只能再点标题。
+  document.addEventListener('pointerdown', handleDocumentPointerDown, true);
+  document.addEventListener('keydown', handleDocumentKeydown);
 });
 
 onUnmounted(() => {
   market.stopRefresh();
+  document.removeEventListener('pointerdown', handleDocumentPointerDown, true);
+  document.removeEventListener('keydown', handleDocumentKeydown);
 });
+
+function handleDocumentPointerDown(e: PointerEvent) {
+  if (!market.expanded) return;
+  const root = rootRef.value;
+  if (root && !root.contains(e.target as Node)) {
+    market.setExpanded(false);
+  }
+}
+
+function handleDocumentKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && market.expanded) {
+    market.setExpanded(false);
+  }
+}
 </script>
 
 <template>
-  <section class="market-overview" aria-label="市场概览">
-    <!-- 统一宏观指标带：左侧纯折叠标题，右侧三组同构指标（成交额 / 涨跌比 / 环境情绪） -->
+  <section ref="rootRef" class="market-overview" aria-label="市场概览">
+    <!-- `# 市场概览` 单行播报条（29px）：成交 / 涨跌比 / 情绪 / 行业领涨摘要 -->
     <div class="overview-header" @click="toggleExpand">
-      <button
-        class="header-title"
-        type="button"
-        :aria-expanded="market.expanded"
-        @click.stop="toggleExpand"
-      >
-        <ChevronDown
-          class="chevron"
-          :class="{ 'chevron-expanded': market.expanded }"
-          :size="12"
-          aria-hidden="true"
-        />
-        <span>市场概览</span>
-      </button>
+      <div class="ov-left">
+        <button
+          class="header-title"
+          type="button"
+          :aria-expanded="market.expanded"
+          title="点击展开/收起市场概览板块榜"
+          @click.stop="toggleExpand"
+        >
+          <span class="ov-hash" aria-hidden="true">#</span>
+          <span>市场概览</span>
+        </button>
+        <span class="ov-divider" aria-hidden="true"></span>
 
-      <div class="metrics-strip">
-        <!-- 指标 1：成交额 -->
+        <!-- 指标 1：两市成交额 -->
         <div class="metric-unit" :title="turnoverTooltip">
-          <span class="metric-label">成交额</span>
+          <span class="metric-label">两市成交</span>
           <span class="metric-value tabular-nums">{{ turnoverText }}</span>
           <span
             v-if="turnoverDelta !== null"
@@ -130,11 +155,7 @@ onUnmounted(() => {
             <span class="metric-slash">/</span>
             <span class="down">{{ down }}</span>
           </span>
-          <span
-            class="breadth-bar"
-            role="img"
-            :aria-label="breadthTooltip"
-          >
+          <span class="breadth-bar" role="img" :aria-label="breadthTooltip">
             <span class="bar-up" :style="{ flex: up }"></span>
             <span class="bar-flat" :style="{ flex: flat }"></span>
             <span class="bar-down" :style="{ flex: down }"></span>
@@ -145,7 +166,7 @@ onUnmounted(() => {
           <span class="metric-missing tabular-nums">--</span>
         </div>
 
-        <!-- 指标 3：环境情绪（与前两项完全统一的「标签 + 主值 + 语义辅标」结构，点击下钻六维详情） -->
+        <!-- 指标 3：环境情绪（点击下钻六维详情） -->
         <template v-if="regime">
           <span class="metric-sep" aria-hidden="true"></span>
           <button
@@ -169,11 +190,39 @@ onUnmounted(() => {
             <ChevronRight class="metric-arrow" :size="12" aria-hidden="true" />
           </button>
         </template>
+
+        <!-- 行业领涨/领跌前三摘要（不新增请求，复用当前板块榜快照） -->
+        <template v-if="industryLeaders.length > 0">
+          <span class="metric-sep ov-leader-sep" aria-hidden="true"></span>
+          <span class="ov-leader-hint">
+            <span class="ov-leader-label">{{ industrySummaryLabel }}</span>
+            <template v-for="(s, idx) in industryLeaders" :key="s.code">
+              <span v-if="idx > 0" class="ov-leader-dot" aria-hidden="true">·</span>
+              <span class="ov-leader-item">
+                {{ s.name }}
+                <span
+                  class="ov-leader-pct tabular-nums"
+                  :class="s.change_pct > 0 ? 'leader-up' : s.change_pct < 0 ? 'leader-down' : 'leader-flat'"
+                >{{ pctText(s.change_pct) }}</span>
+              </span>
+            </template>
+          </span>
+        </template>
+      </div>
+
+      <div class="ov-right">
+        <span class="ov-expand-label">{{ market.expanded ? '收起板块榜' : '展开板块榜' }}</span>
+        <ChevronDown
+          class="ov-chevron"
+          :class="{ 'ov-chevron-expanded': market.expanded }"
+          :size="12"
+          aria-hidden="true"
+        />
       </div>
     </div>
 
-    <!-- 展开态 body -->
-    <div v-if="market.expanded" class="overview-body">
+    <!-- 展开态 body：绝对定位悬浮下拉抽屉，不挤压主图与五档盘口 -->
+    <div v-if="market.expanded" class="overview-body" @click.stop>
       <!-- 紧凑市场环境/情绪摘要条 + 详情入口 -->
       <div v-if="regime" class="regime-strip" :class="`strip-${summaryTone}`">
         <div class="regime-strip-left">
@@ -291,8 +340,10 @@ onUnmounted(() => {
 
 <style scoped>
 .market-overview {
+  position: relative;
+  z-index: 30;
   flex-shrink: 0;
-  border-bottom: 1px solid var(--color-border-0);
+  border-bottom: 1px solid var(--color-border-1);
   background: var(--color-surface-1);
 }
 
@@ -301,47 +352,61 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: var(--space-2) var(--space-4);
+  flex-wrap: nowrap;
+  gap: 10px;
   width: 100%;
-  min-height: 36px;
-  padding: 5px var(--space-4);
+  height: var(--overview-bar-height, 29px);
+  min-height: var(--overview-bar-height, 29px);
+  padding: 0 14px;
+  overflow: hidden;
   cursor: pointer;
   font-family: var(--font-sans);
   color: var(--color-text-primary);
   transition: background var(--transition-fast);
 }
 .overview-header:hover {
-  background: var(--color-bg-elevated);
+  background: var(--color-surface-hover);
+}
+
+.ov-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
 }
 
 .header-title {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   padding: 0;
   border: none;
   background: none;
   font-family: var(--font-sans);
-  font-size: var(--text-sm);
-  font-weight: var(--font-weight-semibold);
+  font-size: 11px;
+  font-weight: 600;
   color: var(--color-text-primary);
   cursor: pointer;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 .header-title:focus-visible {
   outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-  border-radius: var(--radius-sm);
+  outline-offset: 1px;
 }
 
-.chevron {
+.ov-hash {
   color: var(--color-text-tertiary);
-  transition: transform var(--transition-fast);
-  transform: rotate(-90deg);
+  font-family: var(--font-mono);
+  font-weight: 700;
 }
-.chevron-expanded {
-  transform: rotate(0deg);
+.ov-divider {
+  width: 1px;
+  height: 11px;
+  background: var(--color-border-2);
+  flex-shrink: 0;
 }
 
 /* ── 三组同构宏观指标单元（成交额 | 涨跌比 | 环境情绪） ── */
@@ -356,29 +421,30 @@ onUnmounted(() => {
 .metric-unit {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   white-space: nowrap;
-  line-height: 1.2;
+  line-height: 1.1;
+  flex-shrink: 0;
 }
 
 .metric-label {
-  font-size: var(--text-xs);
+  font-size: 11px;
   font-weight: var(--font-weight-normal);
   color: var(--color-text-tertiary);
 }
 
 .metric-value {
   font-family: var(--font-mono);
-  font-size: var(--text-base);
-  font-weight: var(--font-weight-semibold);
+  font-size: 11px;
+  font-weight: 600;
   color: var(--color-text-primary);
 }
 
 .metric-badge {
   font-family: var(--font-mono);
-  font-size: var(--text-xs);
+  font-size: 10px;
   font-weight: var(--font-weight-medium);
-  padding: 1px 5px;
+  padding: 1px 4px;
   border-radius: var(--radius-sm);
   background: var(--color-surface-2);
   color: var(--color-text-secondary);
@@ -395,7 +461,7 @@ onUnmounted(() => {
 .metric-ratio {
   display: inline-flex;
   align-items: baseline;
-  gap: 3px;
+  gap: 2px;
 }
 .metric-slash {
   color: var(--color-text-tertiary);
@@ -405,9 +471,9 @@ onUnmounted(() => {
 
 .breadth-bar {
   display: flex;
-  width: 84px;
-  height: 5px;
-  border-radius: var(--radius-full);
+  width: 68px;
+  height: 4px;
+  border-radius: 1px;
   overflow: hidden;
   background: var(--color-surface-2);
 }
@@ -416,23 +482,23 @@ onUnmounted(() => {
 .bar-down { background: var(--color-down); }
 
 .metric-missing {
-  font-size: var(--text-xs);
+  font-size: 11px;
   color: var(--color-text-tertiary);
 }
 
 .metric-sep {
   width: 1px;
-  height: 13px;
-  background: var(--color-border-1);
+  height: 11px;
+  background: var(--color-border-2);
   flex-shrink: 0;
 }
 
 /* 环境情绪单元：保持与前两项完全一致的字号与基线，仅增加轻微可点击态 + 右箭头 */
 .metric-action {
-  padding: 2px 6px 2px 7px;
-  margin: -2px -6px -2px -2px;
+  padding: 1px 4px 1px 5px;
+  margin: -1px -4px -1px 0;
   border: 1px solid transparent;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   background: transparent;
   font-family: var(--font-sans);
   cursor: pointer;
@@ -453,29 +519,84 @@ onUnmounted(() => {
   gap: 4px;
 }
 .env-dot {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: currentColor;
   flex-shrink: 0;
 }
 .env-state {
   font-family: var(--font-sans);
-  font-size: var(--text-xs);
+  font-size: 11px;
   font-weight: var(--font-weight-semibold);
 }
 .metric-phase {
-  font-size: var(--text-xs);
+  font-size: 11px;
   font-weight: var(--font-weight-semibold);
 }
 .metric-arrow {
   color: var(--color-text-tertiary);
-  margin-left: -2px;
+  margin-left: -1px;
   transition: color var(--transition-fast), transform var(--transition-fast);
 }
 .metric-action:hover .metric-arrow {
-  color: var(--color-accent);
+  color: var(--color-text-primary);
   transform: translateX(1px);
+}
+
+/* 收起态行业领涨摘要：只在有空间时展开，窄窗整体截断而不挤掉核心指标 */
+.ov-leader-hint {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--color-text-secondary);
+}
+.ov-leader-label {
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+  margin-right: 4px;
+}
+.ov-leader-item {
+  flex-shrink: 0;
+}
+.ov-leader-dot {
+  margin: 0 4px;
+  color: var(--color-border-2);
+}
+.ov-leader-sep {
+  display: inline-block;
+}
+@media (max-width: 1340px) {
+  .ov-leader-sep,
+  .ov-leader-hint {
+    display: none;
+  }
+}
+.ov-leader-pct {
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+.leader-up { color: var(--color-up); }
+.leader-down { color: var(--color-down); }
+.leader-flat { color: var(--color-text-tertiary); }
+
+.ov-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
+}
+.ov-chevron {
+  transition: transform var(--transition-fast);
+}
+.ov-chevron-expanded {
+  transform: rotate(180deg);
 }
 
 .tone-up { color: var(--color-up); }
@@ -489,9 +610,21 @@ onUnmounted(() => {
 
 /* ── 展开体 ── */
 .overview-body {
-  padding: var(--space-2) var(--space-4) var(--space-3);
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 40;
+  padding: 10px 14px 12px;
   background: var(--color-surface-0);
-  border-top: 1px solid var(--color-border-0);
+  border-top: 1px solid var(--color-border-1);
+  border-bottom: 1px solid var(--color-border-2);
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.68);
+  max-height: min(440px, calc(100vh - 190px));
+  overflow-y: auto;
+}
+[data-theme="light"] .overview-body {
+  box-shadow: 0 18px 36px rgba(0, 0, 0, 0.14);
 }
 
 .regime-strip {
@@ -499,27 +632,32 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  margin-bottom: var(--space-2);
-  padding: 8px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-border-0);
+  margin-bottom: 8px;
+  padding: 7px 12px;
+  border-radius: 0;
+  border: 1px solid var(--color-border-1);
+  border-left: 2px solid var(--color-text-secondary);
   background: var(--color-surface-1);
 }
 .strip-up {
-  background: color-mix(in srgb, var(--color-up) 6%, var(--color-surface-1));
-  border-color: color-mix(in srgb, var(--color-up) 22%, var(--color-border-0));
+  background: var(--color-surface-1);
+  border-color: var(--color-border-1);
+  border-left-color: var(--color-up);
 }
 .strip-down {
-  background: color-mix(in srgb, var(--color-down) 6%, var(--color-surface-1));
-  border-color: color-mix(in srgb, var(--color-down) 22%, var(--color-border-0));
+  background: var(--color-surface-1);
+  border-color: var(--color-border-1);
+  border-left-color: var(--color-down);
 }
 .strip-warn {
-  background: color-mix(in srgb, var(--color-warning) 6%, var(--color-surface-1));
-  border-color: color-mix(in srgb, var(--color-warning) 24%, var(--color-border-0));
+  background: var(--color-surface-1);
+  border-color: var(--color-border-1);
+  border-left-color: var(--color-warning);
 }
 .strip-info {
-  background: color-mix(in srgb, var(--color-accent) 6%, var(--color-surface-1));
-  border-color: color-mix(in srgb, var(--color-accent) 24%, var(--color-border-0));
+  background: var(--color-surface-1);
+  border-color: var(--color-border-1);
+  border-left-color: var(--color-text-primary);
 }
 
 .regime-strip-left {
@@ -564,11 +702,11 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 4px 10px;
+  padding: 3px 9px;
   border-radius: var(--radius-sm);
-  background: var(--color-accent-dim);
-  border: 1px solid color-mix(in srgb, var(--color-accent) 34%, var(--color-border-0));
-  color: var(--color-accent);
+  background: transparent;
+  border: 1px solid var(--color-border-2);
+  color: var(--color-text-secondary);
   font-size: var(--text-xs);
   font-family: var(--font-sans);
   font-weight: var(--font-weight-semibold);
@@ -577,7 +715,8 @@ onUnmounted(() => {
   transition: filter var(--transition-fast);
 }
 .detail-entry-btn:hover {
-  filter: brightness(1.15);
+  background: var(--color-surface-2);
+  color: var(--color-text-primary);
 }
 .detail-entry-btn:focus-visible {
   outline: 2px solid var(--color-accent);
@@ -587,14 +726,15 @@ onUnmounted(() => {
 .direction-toggle {
   display: flex;
   gap: 2px;
-  margin-bottom: var(--space-2);
+  margin-bottom: 8px;
   padding: 2px;
   border-radius: var(--radius-md);
   background: var(--color-surface-2);
+  border: 1px solid var(--color-border-1);
   width: fit-content;
 }
 .direction-btn {
-  padding: 3px 12px;
+  padding: 2px 10px;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -609,28 +749,30 @@ onUnmounted(() => {
   color: var(--color-text-secondary);
 }
 .direction-btn-active {
-  background: var(--color-accent-dim);
-  color: var(--color-accent);
+  background: var(--color-surface-3);
+  color: var(--color-text-primary);
   font-weight: var(--font-weight-medium);
 }
 
 .sector-columns {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: var(--space-6);
+  gap: 20px;
 }
 
 .sector-column-title {
-  margin: 0 0 var(--space-2);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  color: var(--color-text-secondary);
+  margin: 0 0 5px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--color-border-1);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text-tertiary);
 }
 
 .sector-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 3px;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -639,11 +781,13 @@ onUnmounted(() => {
 .sector-row {
   position: relative;
   display: grid;
-  grid-template-columns: 14px minmax(0, 1fr) auto 104px;
+  grid-template-columns: 18px minmax(0, 1fr) 68px 110px;
   align-items: center;
-  gap: var(--space-3);
-  padding: 4px 8px;
-  border-radius: var(--radius-md);
+  gap: 10px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 0;
+  overflow: hidden;
 }
 
 .sector-bar {
@@ -651,7 +795,7 @@ onUnmounted(() => {
   left: 0;
   top: 0;
   bottom: 0;
-  border-radius: var(--radius-md);
+  border-radius: 0;
   pointer-events: none;
 }
 .row-up .sector-bar {
@@ -664,17 +808,18 @@ onUnmounted(() => {
 .sector-rank {
   position: relative;
   text-align: right;
-  font-size: var(--text-xs);
+  font-size: 10.5px;
   color: var(--color-text-tertiary);
 }
 .rank-top {
-  color: var(--color-text-secondary);
-  font-weight: var(--font-weight-medium);
+  color: var(--color-text-primary);
+  font-weight: 700;
 }
 .sector-name {
   position: relative;
   min-width: 0;
   color: var(--color-text-primary);
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -682,21 +827,20 @@ onUnmounted(() => {
 .sector-pct {
   position: relative;
   justify-self: end;
-  min-width: 56px;
+  min-width: 60px;
   text-align: right;
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-semibold);
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 600;
   white-space: nowrap;
 }
-.pct-up { background: var(--color-up-bg); color: var(--color-up); }
-.pct-down { background: var(--color-down-bg); color: var(--color-down); }
-.pct-flat { background: var(--color-surface-2); color: var(--color-text-secondary); }
+.pct-up { color: var(--color-up); }
+.pct-down { color: var(--color-down); }
+.pct-flat { color: var(--color-text-secondary); }
 .sector-leader {
   position: relative;
-  color: var(--color-text-secondary);
+  color: var(--color-text-tertiary);
   text-align: left;
+  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

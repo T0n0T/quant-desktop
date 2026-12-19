@@ -214,6 +214,42 @@ describe('IPC 参数拼写', () => {
 
     await expect(store.deleteGroup(2)).resolves.toBe(3);
   });
+
+  it('removeManyStocks 一次批量删除后重拉快照', async () => {
+    const store = await load(
+      snapshot([item(1, 'a'), item(2, 'b')], [group(1, '自选股', [1, 2])]),
+    );
+    invokeMock.mockClear();
+    invokeMock.mockResolvedValueOnce(undefined); // remove_watches
+    invokeMock.mockResolvedValueOnce(snapshot([], [group(1, '自选股', [])]));
+
+    await store.removeManyStocks([
+      item(1, 'a'),
+      item(2, 'b'),
+    ]);
+
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual([
+      'remove_watches',
+      'get_watchlist',
+    ]);
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'remove_watches', { ids: [1, 2] });
+  });
+
+  it('removeManyStocks 失败时向上抛错给界面提示，且不置全局错误', async () => {
+    const store = await load(
+      snapshot([item(1, 'a'), item(2, 'b')], [group(1, '自选股', [1, 2])]),
+    );
+    invokeMock.mockRejectedValueOnce(new Error('disk busy'));
+
+    await expect(
+      store.removeManyStocks([
+        item(1, 'a'),
+        item(2, 'b'),
+      ]),
+    ).rejects.toThrow('disk busy');
+    expect(store.items.map((i) => i.code)).toEqual(['a', 'b']);
+    expect(store.error).toBeNull();
+  });
 });
 
 describe('setTickerEnabled 的乐观更新', () => {

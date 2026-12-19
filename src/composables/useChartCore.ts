@@ -1,6 +1,13 @@
 import { ref, watch, onUnmounted, type Ref, type MaybeRef, unref } from 'vue';
 import { init, dispose } from 'klinecharts';
-import type { CandleTooltipLegendsCustomCallback, Chart, KLineData as KCLineData, Period } from 'klinecharts';
+import type {
+  AxisCreateTicksParams,
+  AxisTick,
+  CandleTooltipLegendsCustomCallback,
+  Chart,
+  KLineData as KCLineData,
+  Period,
+} from 'klinecharts';
 import type { PeriodType } from '@/types';
 import { useSettingsStore } from '@/stores/settings';
 import { getPricePrecision } from '@/utils/format';
@@ -15,6 +22,26 @@ import { isMinuteK, minuteKSpan } from './minutePeriod';
  */
 function tooltipPriceText(value: number, precision: number): string {
   return value.toFixed(precision).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/** 时间轴标签离画布边缘的最小安全距离（`2026-08` 10px 等宽文本半宽约 21px）。 */
+const AXIS_TICK_INSET = 22;
+
+/**
+ * K 线时间轴刻度收口。
+ *
+ * klinecharts 默认把最左/最右可见刻度画在画布边缘并居中对齐，首尾的
+ * `YYYY-MM` 文本会有一半被 canvas 裁掉。这里只把越界的刻度坐标推回安全
+ * 区内，保留默认选刻度的节奏、时间格式与 value 语义；分时图随后会用自己的
+ * 固定交易时段 createTicks 覆盖它。
+ */
+function insetTimeAxisTicks({ defaultTicks, bounding }: AxisCreateTicksParams): AxisTick[] {
+  const inset = Math.min(AXIS_TICK_INSET, Math.max(0, bounding.width / 4));
+  const maxCoord = Math.max(inset, bounding.width - inset);
+  return defaultTicks.map((tick) => {
+    const coord = Math.min(Math.max(tick.coord, inset), maxCoord);
+    return coord === tick.coord ? tick : { ...tick, coord };
+  });
 }
 
 /**
@@ -69,33 +96,35 @@ export function useChartCore(options: {
     const rootStyle = getComputedStyle(document.documentElement);
     const up = rootStyle.getPropertyValue('--color-up').trim() || '#f85149';
     const down = rootStyle.getPropertyValue('--color-down').trim() || '#3fb950';
-    const noChange = '#8b949e';
-    // 多条均线配色按配置顺序使用；分时均价线固定取第 2 个，保持黄色口径。
+    const noChange = isDark ? '#7a828f' : '#6b7280';
+    // 多条均线配色按配置顺序使用（MA5 琥珀 / MA10 天蓝 / MA20 橙 / MA60 紫）。
+    // 分时均价线独立走 avgLineColor，不再借用均线数组第 2 个颜色。
     const lineColors = isDark
-      ? ['#F1F1F1', '#FFD302', '#E454CE', '#32CD32', '#01C5C4', '#FF7F50', '#6495ED', '#DAA520', '#7FFFD4', '#FF69B4']
-      : ['#333333', '#CC8800', '#B8308F', '#1E8C4A', '#0A8A8A', '#C84B28', '#4169B1', '#996515', '#188A75', '#C33A79'];
+      ? ['#e5a93c', '#47b5d8', '#d96b43', '#9b6ede', '#2dd4bf', '#f472b6', '#a3e635', '#fb7185', '#38bdf8', '#facc15']
+      : ['#c9830a', '#0284c7', '#d94e1f', '#7c3aed', '#0d9488', '#db2777', '#65a30d', '#e11d48', '#0369a1', '#ca8a04'];
     return {
       up,
       down,
       noChange,
-      lineColor: isDark ? '#58a6ff' : '#0969da',
-      avgLineColor: lineColors[1],
-      gridHColor: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.06)',
-      gridVColor: isDark ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.04)',
-      axisColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.1)',
-      tickColor: isDark ? '#8b949e' : '#656d76',
-      tooltipBg: isDark ? 'rgba(22,27,34,0.95)' : 'rgba(255,255,255,0.95)',
-      tooltipText: isDark ? '#c9d1d9' : '#24292f',
-      separatorColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)',
-      crosshairBg: isDark ? 'rgba(22,27,34,0.9)' : 'rgba(31,35,40,0.85)',
-      crosshairText: isDark ? '#c9d1d9' : '#e6edf3',
+      lineColor: isDark ? '#e9edf3' : '#111827',
+      avgLineColor: isDark ? '#f5a623' : '#d97706',
+      gridHColor: isDark ? 'rgba(255,255,255,0.055)' : 'rgba(0,0,0,0.055)',
+      gridVColor: isDark ? 'rgba(255,255,255,0.032)' : 'rgba(0,0,0,0.032)',
+      axisColor: isDark ? '#222222' : '#e2e5e9',
+      tickColor: isDark ? '#7a828f' : '#6b7280',
+      tooltipBg: isDark ? 'rgba(12,12,12,0.95)' : 'rgba(255,255,255,0.95)',
+      tooltipText: isDark ? '#c2c8d1' : '#3b424d',
+      separatorColor: isDark ? '#222222' : '#e2e5e9',
+      crosshairBg: isDark ? '#272727' : '#111318',
+      crosshairText: '#f3f5f8',
+      crosshairLineColor: isDark ? 'rgba(255,255,255,0.32)' : 'rgba(17,19,24,0.30)',
       // 副图指标配色 — 柱子跟随涨跌令牌（含配色方案），透明度随深/浅主题微调
       indicatorBarUp: hexToRgba(up, isDark ? 0.7 : 0.72),
       indicatorBarDown: hexToRgba(down, isDark ? 0.7 : 0.72),
       indicatorBarNoChange: hexToRgba(noChange, 0.6),
       // 量比柱低透明度
-      volumeBarUp: hexToRgba(up, isDark ? 0.5 : 0.55),
-      volumeBarDown: hexToRgba(down, isDark ? 0.5 : 0.55),
+      volumeBarUp: hexToRgba(up, isDark ? 0.42 : 0.45),
+      volumeBarDown: hexToRgba(down, isDark ? 0.42 : 0.45),
       volumeBarNoChange: hexToRgba(noChange, isDark ? 0.45 : 0.5),
       lineColors,
     };
@@ -138,7 +167,7 @@ export function useChartCore(options: {
       candle: {
         type: 'area',
         bar: { upColor: c.up, downColor: c.down, upBorderColor: c.up, downBorderColor: c.down, upWickColor: c.up, downWickColor: c.down, noChangeColor: c.noChange, noChangeBorderColor: c.noChange, noChangeWickColor: c.noChange, compareRule: 'current_open' },
-        area: { lineSize: 1.5, lineColor: '#58a6ff' },
+        area: { lineSize: 1.5, lineColor: c.lineColor },
         tooltip: {
           // 均价并入蜡烛 tooltip 的同一行（放在「量」后面），不再让均价指标单独占一行。
           // 指标自身的那行图例在 useMinuteChart 里通过「空短名 + 无 title 的 figure」关掉。
@@ -163,13 +192,32 @@ export function useChartCore(options: {
             }) as CandleTooltipLegendsCustomCallback,
           },
           title: { show: false },
-          rect: { position: 'pointer', paddingLeft: 8, paddingTop: 4, paddingRight: 8, paddingBottom: 4, offsetLeft: 12, offsetTop: 8, offsetRight: 0, offsetBottom: 0, borderRadius: 4, borderSize: 0, backgroundColor: c.tooltipBg },
+          rect: { position: 'fixed', paddingLeft: 8, paddingTop: 4, paddingRight: 8, paddingBottom: 4, offsetLeft: 12, offsetTop: 8, offsetRight: 0, offsetBottom: 0, borderRadius: 3, borderSize: 0, backgroundColor: c.tooltipBg },
           text: { size: 11, color: c.tooltipText, family: 'var(--font-sans)' },
         } as any, // text 为遗留字段，不在 v10 CandleTooltipStyle 类型中
         priceMark: {
           high: { show: false },
           low: { show: false },
-          last: { show: false, upColor: c.up, downColor: c.down, noChangeColor: c.noChange, extendTexts: [] },
+          last: {
+            show: true,
+            upColor: c.up,
+            downColor: c.down,
+            noChangeColor: c.noChange,
+            extendTexts: [],
+            line: { show: true, style: 'dashed', dashedValue: [4, 4], size: 1 },
+            text: {
+              show: true,
+              size: 10,
+              family: 'var(--font-mono)',
+              weight: '600',
+              paddingLeft: 4,
+              paddingTop: 2,
+              paddingRight: 4,
+              paddingBottom: 2,
+              color: '#ffffff',
+              borderRadius: 2,
+            },
+          } as any,
         },
       },
       indicator: {
@@ -198,8 +246,8 @@ export function useChartCore(options: {
       separator: { size: 1, color: c.separatorColor, fill: false, activeBackgroundColor: 'rgba(255,255,255,0.02)' },
       crosshair: {
         show: true,
-        horizontal: { show: true, line: { show: true, color: c.lineColor, size: 1 }, text: { show: true, size: 10, color: c.crosshairText, family: 'var(--font-mono)', backgroundColor: c.crosshairBg, paddingLeft: 4, paddingTop: 2, paddingRight: 4, paddingBottom: 2 } as any }, // backgroundColor 不在 StateTextStyle 中
-        vertical: { show: true, line: { show: true, color: c.lineColor, size: 1 }, text: { show: true, size: 10, color: c.crosshairText, family: 'var(--font-mono)', backgroundColor: c.crosshairBg, paddingLeft: 4, paddingTop: 2, paddingRight: 4, paddingBottom: 2 } as any },
+        horizontal: { show: true, line: { show: true, color: c.crosshairLineColor, size: 1, style: 'dashed', dashedValue: [4, 4] }, text: { show: true, size: 10, color: c.crosshairText, family: 'var(--font-mono)', backgroundColor: c.crosshairBg, paddingLeft: 4, paddingTop: 2, paddingRight: 4, paddingBottom: 2 } as any }, // backgroundColor 不在 StateTextStyle 中
+        vertical: { show: true, line: { show: true, color: c.crosshairLineColor, size: 1, style: 'dashed', dashedValue: [4, 4] }, text: { show: true, size: 10, color: c.crosshairText, family: 'var(--font-mono)', backgroundColor: c.crosshairBg, paddingLeft: 4, paddingTop: 2, paddingRight: 4, paddingBottom: 2 } as any },
       },
     });
   }
@@ -213,7 +261,7 @@ export function useChartCore(options: {
       candle: {
         type: 'candle_solid',
         bar: { upColor: c.up, downColor: c.down, upBorderColor: c.up, downBorderColor: c.down, upWickColor: c.up, downWickColor: c.down, noChangeColor: c.noChange, noChangeBorderColor: c.noChange, noChangeWickColor: c.noChange, compareRule: 'current_open' },
-        area: { lineSize: 1.5, lineColor: '#58a6ff' },
+        area: { lineSize: 1.5, lineColor: c.lineColor },
         tooltip: {
           legend: {
             template: [
@@ -227,7 +275,7 @@ export function useChartCore(options: {
             ],
           },
           title: { show: false },
-          rect: { position: 'pointer', paddingLeft: 8, paddingTop: 4, paddingRight: 8, paddingBottom: 4, offsetLeft: 12, offsetTop: 8, offsetRight: 0, offsetBottom: 0, borderRadius: 4, borderSize: 0, backgroundColor: c.tooltipBg },
+          rect: { position: 'fixed', paddingLeft: 8, paddingTop: 4, paddingRight: 8, paddingBottom: 4, offsetLeft: 12, offsetTop: 8, offsetRight: 0, offsetBottom: 0, borderRadius: 3, borderSize: 0, backgroundColor: c.tooltipBg },
           text: { size: 11, color: c.tooltipText, family: 'var(--font-sans)' },
         } as any, // text 为遗留字段
         priceMark: {
@@ -236,7 +284,26 @@ export function useChartCore(options: {
           // 上涨那根，染成红/绿会被误读成方向。
           high: { show: true, color: c.tickColor, textSize: 10, textFamily: 'var(--font-sans)' },
           low: { show: true, color: c.tickColor, textSize: 10, textFamily: 'var(--font-sans)' },
-          last: { show: false, upColor: c.up, downColor: c.down, noChangeColor: c.noChange, extendTexts: [] },
+          last: {
+            show: true,
+            upColor: c.up,
+            downColor: c.down,
+            noChangeColor: c.noChange,
+            extendTexts: [],
+            line: { show: true, style: 'dashed', dashedValue: [4, 4], size: 1 },
+            text: {
+              show: true,
+              size: 10,
+              family: 'var(--font-mono)',
+              weight: '600',
+              paddingLeft: 4,
+              paddingTop: 2,
+              paddingRight: 4,
+              paddingBottom: 2,
+              color: '#ffffff',
+              borderRadius: 2,
+            },
+          } as any,
         },
       },
     });
@@ -307,6 +374,7 @@ export function useChartCore(options: {
         error.value = '图表初始化失败';
         return false;
       }
+      chart.value.overrideXAxis({ createTicks: insetTimeAxisTicks });
       observeChartResize(options.chartRef.value);
     }
 

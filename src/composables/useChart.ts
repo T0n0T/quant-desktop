@@ -3,13 +3,15 @@ import { invoke } from '@tauri-apps/api/core';
 import type { KLineData as KCLineData, DataLoader } from 'klinecharts';
 import type { KLineData, PeriodType, SubIndicatorType, MainOverlayType } from '@/types';
 import { useSettingsStore } from '@/stores/settings';
-import { subPaneHeight } from '@/utils/paneSize';
+import { dualSubPaneHeights, subPaneHeight } from '@/utils/paneSize';
 import { syncMovingAverage } from '@/utils/movingAverage';
 import { minuteKSpan } from './minutePeriod';
 import { useChartCore } from './useChartCore';
 
 /** 固定副图 pane ID — 切换指标时复用同一个子窗格 */
 const SUB_PANE_ID = 'sub_indicator_pane';
+/** 双副图模式下的 VOLUME 独立 pane（单副图时 VOLUME 回到 SUB_PANE_ID，不留空窗格） */
+const VOLUME_PANE_ID = 'volume_pane';
 
 /**
  * K 线图 composable — 用于日/周/月 K 及分钟 K 线图。
@@ -21,6 +23,7 @@ export function useChart(options: {
   market: MaybeRef<string>;
   name?: MaybeRef<string>;
   subIndicator?: MaybeRef<SubIndicatorType>;
+  dualSubPane?: MaybeRef<boolean>;
   mainOverlay?: MaybeRef<MainOverlayType>;
 }) {
   const settings = useSettingsStore();
@@ -268,18 +271,38 @@ export function useChart(options: {
 
   // ---- 副图指标 ----
 
-  /**
-   * 副图高度。klinecharts 的 pane 高度是**固定像素**，主图吃掉剩余空间；
-   * 默认 100px 在小视口下会占到图区三分之一以上，喧宾夺主。口径见 utils/paneSize
-   * （分时图的成交量副图共用同一份，切周期时高度不跳）。
-   */
-  function currentSubPaneHeight(): number {
-    return subPaneHeight(options.chartRef.value?.clientHeight ?? 0);
+  /** 当前是否双副图（VOLUME + MACD/KDJ/RSI）。 */
+  function isDualSubPane(): boolean {
+    return unref(options.dualSubPane) === true;
   }
 
-  function applySubPaneHeight() {
+  function selectedSubIndicator(): SubIndicatorType {
+    return unref(options.subIndicator) ?? 'VOL';
+  }
+
+  /**
+   * 双副图里的振荡指标：双副图下第二个 pane 永远是 MACD/KDJ/RSI 之一。
+   * 若上层在切换瞬间仍传 VOL（例如刚点单 VOL 再开双副图），回退到 MACD。
+   */
+  function oscillatorName(): Exclude<SubIndicatorType, 'VOL'> {
+    const selected = selectedSubIndicator();
+    return selected === 'VOL' ? 'MACD' : selected;
+  }
+
+  /**
+   * 副图高度。klinecharts 的 pane 高度是**固定像素**，主图吃掉剩余空间；
+   * 单副图口径见 utils/paneSize.subPaneHeight，双副图见 dualSubPaneHeights。
+   */
+  function applySubPaneHeights() {
     if (!chart.value) return;
-    chart.value.setPaneOptions({ id: SUB_PANE_ID, height: currentSubPaneHeight() });
+    const total = options.chartRef.value?.clientHeight ?? 0;
+    if (isDualSubPane()) {
+      const heights = dualSubPaneHeights(total);
+      chart.value.setPaneOptions({ id: VOLUME_PANE_ID, height: heights.volumeHeight });
+      chart.value.setPaneOptions({ id: SUB_PANE_ID, height: heights.subHeight });
+    } else {
+      chart.value.setPaneOptions({ id: SUB_PANE_ID, height: subPaneHeight(total) });
+    }
   }
 
   /** 图区高度随详情面板/窗口变化时同步副图比例（不监听会一直停留在初始像素值） */
@@ -290,19 +313,57 @@ export function useChart(options: {
     if (!el || typeof ResizeObserver === 'undefined' || paneResizeObserver) return;
     paneResizeObserver = new ResizeObserver(() => {
       // 等 klinecharts 自己的 ResizeObserver 先按新高度排完，下一帧再改副图
-      requestAnimationFrame(applySubPaneHeight);
+      requestAnimationFrame(applySubPaneHeights);
     });
     paneResizeObserver.observe(el);
   }
 
-  function syncSubIndicator(name: SubIndicatorType) {
+  /**
+   * 在指定 pane 上幂等同步一个指标：同名且仅有一个时不重建，否则 createIndicator
+   * （同 paneId、isStack=false 会替换旧指标；空 pane 会被自动移除/重建）。
+   */
+  function ensurePaneIndicator(paneId: string, name: SubIndicatorType) {
     if (!chart.value) return;
+    const existing = chart.value.getIndicators({ paneId });
+    if (existing.length === 1 && existing[0]?.name === name) return;
     // v10：createIndicator(value, isStack?)，paneId 须写入 value 内；同一 paneId 且 isStack=false 会替换旧指标。
     // VOL 需带自定义外观（v10 overrideIndicator 仅对已存在指标生效，故在创建时一次性传入）。
-    const create = name === 'VOL' ? volIndicatorConfig(SUB_PANE_ID) : { name, paneId: SUB_PANE_ID };
+    const create = name === 'VOL' ? volIndicatorConfig(paneId) : { name, paneId };
     chart.value.createIndicator(create as any);
-    // 切换指标可能重建 pane（回到默认 100px），每次创建后都按当前图高再定一次
-    applySubPaneHeight();
+  }
+
+  /**
+   * 同步双副图 / 单副图与当前副图指标。
+   *
+   * - 双副图：独立 VOLUME（带均量线默认参数）+ 独立振荡指标（MACD/KDJ/RSI）。
+   *   两个 pane 显式指定 order（VOLUME 1、振荡 2），稳定排在蜡烛 pane(0) 与
+   *   X 轴(max) 之间；否则从单副图切双副图时后创建的 VOLUME 可能跑到通道下方。
+   * - 单副图：移除 VOLUME pane，只在 SUB_PANE_ID 上保留当前选择（成交量或任一振荡指标）。
+   *
+   * 只同步指标与 pane，不触碰数据加载、dataEpoch、AbortController 或 canPageHistory。
+   */
+  function syncSubIndicators() {
+    const c = chart.value;
+    if (!c) return;
+
+    if (isDualSubPane()) {
+      // 先建 VOLUME，再确保振荡指标存在，配合显式 order 把顺序钉死。
+      if (c.getIndicators({ paneId: VOLUME_PANE_ID }).length === 0) {
+        c.createIndicator(volIndicatorConfig(VOLUME_PANE_ID) as any);
+      }
+      ensurePaneIndicator(SUB_PANE_ID, oscillatorName());
+      c.setPaneOptions({ id: VOLUME_PANE_ID, order: 1 });
+      c.setPaneOptions({ id: SUB_PANE_ID, order: 2 });
+    } else {
+      if (c.getIndicators({ paneId: VOLUME_PANE_ID }).length > 0) {
+        c.removeIndicator({ paneId: VOLUME_PANE_ID });
+      }
+      ensurePaneIndicator(SUB_PANE_ID, selectedSubIndicator());
+      c.setPaneOptions({ id: SUB_PANE_ID, order: 2 });
+    }
+
+    // 新建/替换指标可能把 pane 重置回默认 100px，每次同步后按当前图高再定一次。
+    applySubPaneHeights();
   }
 
   // ---- 主图叠加指标 ----
@@ -411,14 +472,7 @@ export function useChart(options: {
   // ---- 初始化 ----
 
   function initChart(period: PeriodType) {
-    const isNew = initChartCore(period);
-
-    if (isNew) {
-      // 首次创建副图指标（VOL 自定义外观在 volIndicatorConfig 中一次性传入）
-      if (options.subIndicator) {
-        syncSubIndicator(unref(options.subIndicator)!);
-      }
-    }
+    initChartCore(period);
 
     if (!chart.value) return;
     observePaneResize();
@@ -427,15 +481,10 @@ export function useChart(options: {
       // 叠加主图指标（MA/BOLL）到蜡烛 pane
       syncMainOverlay(unref(options.mainOverlay) ?? 'MA');
 
-      // 周期切换后确保副图指标还在
+      // 首次创建和周期切换都走幂等同步：双副图/单副图与副图指标状态不丢。
       if (options.subIndicator) {
-        const currentSub = unref(options.subIndicator)!;
-        const existingSub = chart.value.getIndicators({ paneId: SUB_PANE_ID });
-        if (existingSub.length === 0 || existingSub[0]?.name !== currentSub) {
-          syncSubIndicator(currentSub);
-        }
+        syncSubIndicators();
       }
-      applySubPaneHeight();
     }
   }
 
@@ -465,8 +514,12 @@ export function useChart(options: {
   watch(() => [settings.theme, settings.colorScheme], () => {
     reapplyStyles();
     syncActiveMainOverlay();
-    if (chart.value && unref(options.subIndicator) === 'VOL') {
-      chart.value.overrideIndicator(volIndicatorConfig(SUB_PANE_ID) as any);
+    if (chart.value) {
+      for (const paneId of [VOLUME_PANE_ID, SUB_PANE_ID]) {
+        if (chart.value.getIndicators({ paneId, name: 'VOL' }).length > 0) {
+          chart.value.overrideIndicator(volIndicatorConfig(paneId) as any);
+        }
+      }
     }
   });
 
@@ -475,8 +528,14 @@ export function useChart(options: {
   }, { deep: true });
 
   if (options.subIndicator) {
-    watch(() => unref(options.subIndicator)!, (newVal) => {
-      syncSubIndicator(newVal);
+    watch(() => unref(options.subIndicator)!, () => {
+      syncSubIndicators();
+    });
+  }
+
+  if (options.dualSubPane) {
+    watch(() => unref(options.dualSubPane), () => {
+      syncSubIndicators();
     });
   }
 

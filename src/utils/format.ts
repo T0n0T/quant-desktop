@@ -217,7 +217,14 @@ export function marketTag(code: string, category: string): string {
     case 'ETF': return 'ETF';
     case 'LOF': return 'LOF';
     case 'GP-B': return isSh ? '沪B' : isSz ? '深B' : 'B股';
-    case 'GP-A': return isSh ? '沪A' : isSz ? '深A' : isBj ? '北A' : 'A股';
+    case 'GP-A': {
+      // 与行情软件习惯一致：科创板（688/689）与创业板（300/301）单独标记，
+      // 其余 A 股才按交易所显示沪A/深A/北A。
+      const n = isSh || isSz || isBj ? code.slice(2) : code;
+      if (isSh && (n.startsWith('688') || n.startsWith('689'))) return '科创';
+      if (isSz && (n.startsWith('300') || n.startsWith('301'))) return '创业';
+      return isSh ? '沪A' : isSz ? '深A' : isBj ? '北A' : 'A股';
+    }
     default: return '';
   }
 }

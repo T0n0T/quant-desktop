@@ -7,10 +7,11 @@ import StatusBar from './StatusBar.vue';
 import QuickSearchDialog from './QuickSearchDialog.vue';
 import WindowResizeHandles from './WindowResizeHandles.vue';
 import { useWindowChrome } from '@/composables/useWindowChrome';
-import { defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, ref } from 'vue';
+import { defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useSettingsStore } from '@/stores/settings';
 import { useWatchlistStore } from '@/stores/watchlist';
+import { useWorkspaceStore } from '@/stores/workspace';
 import type { StockBrief, WatchItem } from '@/types';
 import { CircleAlert, RefreshCw, TriangleAlert } from '@lucide/vue';
 import { prefetchWhenIdle } from '@/utils/prefetch';
@@ -32,6 +33,7 @@ const SettingsPage = defineAsyncComponent({
 
 const settings = useSettingsStore();
 const watchlist = useWatchlistStore();
+const workspace = useWorkspaceStore();
 const { isMaximized } = useWindowChrome();
 
 /**
@@ -46,10 +48,42 @@ const clearStockDetailFn = ref<(() => void) | null>(null);
 
 provide(CLEAR_INDEX_DETAIL_KEY, {
   registerClearIndexFn: (fn: () => void) => { clearIndexDetailFn.value = fn; },
-  clearIndexDetail: () => { clearIndexDetailFn.value?.(); },
+  clearIndexDetail: () => {
+    workspace.clearIndex();
+    clearIndexDetailFn.value?.();
+  },
   registerClearStockFn: (fn: () => void) => { clearStockDetailFn.value = fn; },
-  clearStockDetail: () => { clearStockDetailFn.value?.(); },
+  clearStockDetail: () => {
+    workspace.clearStock();
+    clearStockDetailFn.value?.();
+  },
 });
+
+/**
+ * 首屏默认选中：自选快照首次到达（或当前分组首次有标的）时自动选第一只，
+ * 让右侧工作台的图表 + 五档盘口直接有内容。只做一次；用户此后主动收起或点指数不再抢焦点。
+ */
+let didInitialAutoSelect = false;
+watch(
+  () => [
+    watchlist.visibleItems.map((item) => item.id).join(','),
+    workspace.selectedStock != null,
+    workspace.selectedIndex != null,
+  ] as const,
+  ([, hasStock, hasIndex]) => {
+    if (didInitialAutoSelect) return;
+    if (hasStock || hasIndex) {
+      didInitialAutoSelect = true;
+      return;
+    }
+    const first = watchlist.visibleItems[0];
+    if (first) {
+      didInitialAutoSelect = true;
+      workspace.selectStock(first);
+    }
+  },
+  { immediate: true },
+);
 
 function handleGlobalKeydown(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -60,7 +94,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
 }
 
 async function handleQuickSelectStock(item: WatchItem) {
-  clearIndexDetailFn.value?.();
+  workspace.clearIndex();
   // 若目标标的未在当前分组，自动切到它所在的第一个分组
   const inCurrentGroup = watchlist.visibleItems.some((i) => i.id === item.id);
   if (!inCurrentGroup) {
@@ -75,7 +109,7 @@ async function handleQuickSelectStock(item: WatchItem) {
 
 /** 快捷搜索直接看图：不加入自选、不切换当前分组，直接在右侧详情抽屉预览 */
 async function handleQuickPreviewStock(stock: StockBrief) {
-  clearIndexDetailFn.value?.();
+  workspace.clearIndex();
   await nextTick();
   watchlistTableRef.value?.selectStock({
     code: stock.code,

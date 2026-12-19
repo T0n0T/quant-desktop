@@ -246,7 +246,8 @@ export type PeriodType =
   | 'weekly'
   | 'monthly';
 
-export type SubIndicatorType = 'VOL' | 'MACD';
+/** K 线副图指标：单副图时可任选；双副图时 VOLUME 常驻 + MACD/KDJ/RSI 之一。 */
+export type SubIndicatorType = 'VOL' | 'MACD' | 'KDJ' | 'RSI';
 
 /** 主图叠加指标 — 均线 / 布林通道，叠加在蜡烛 pane 上（区别于副图指标） */
 export type MainOverlayType = 'MA' | 'BOLL';

@@ -13,7 +13,7 @@ describe('splitPane', () => {
     const bounds = getDrawerBounds(1388);
     expect(bounds.min).toBe(SPLIT_MIN_DRAWER_WIDTH);
     expect(bounds.max).toBe(SPLIT_MAX_DRAWER_WIDTH);
-    expect(defaultDrawerWidth(1388)).toBe(597);
+    expect(defaultDrawerWidth(1388)).toBe(663);
   });
 
   it('中等窗口（1080px）时受 65% 比例和左侧 360px 保底双重约束', () => {

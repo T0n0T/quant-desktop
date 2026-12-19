@@ -31,19 +31,21 @@ const prevClose = computed(() => {
     role="button"
     tabindex="0"
     :aria-label="`查看 ${index.name} 详情`"
+    :title="`${index.name} ${formatPrice(index.price)} ${index.change >= 0 ? '+' : ''}${formatPrice(index.change)} ${index.change_pct >= 0 ? '+' : ''}${index.change_pct.toFixed(2)}%`"
     @click="emit('select', index)"
     @keydown.enter="emit('select', index)"
     @keydown.space.prevent="emit('select', index)"
   >
     <div class="index-info">
-      <span class="index-name">{{ index.name }}</span>
-      <span class="index-price tabular-nums" :class="isUp ? 'up' : 'down'">
+      <div class="index-top-row">
+        <span class="index-name">{{ index.name }}</span>
+        <span class="index-pct tabular-nums" :class="isUp ? 'up' : 'down'">
+          {{ isUp ? '+' : '' }}{{ index.change_pct.toFixed(2) }}%
+        </span>
+      </div>
+      <span class="index-price tabular-nums">
         {{ formatPrice(index.price) }}
       </span>
-      <div class="index-change-row tabular-nums" :class="isUp ? 'up' : 'down'">
-        <span>{{ isUp ? '+' : '' }}{{ formatPrice(index.change) }}</span>
-        <span>{{ isUp ? '+' : '' }}{{ index.change_pct.toFixed(2) }}%</span>
-      </div>
     </div>
 
     <div class="index-sparkline">
@@ -51,7 +53,8 @@ const prevClose = computed(() => {
         :code="index.code"
         market="CN"
         chart-style="plain"
-        :width="56"
+        :width="40"
+        :height="20"
         :prev-close="prevClose"
         :price="index.price"
       />
@@ -65,53 +68,49 @@ const prevClose = computed(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2);
-  background: var(--color-surface-1);
-  border: 1px solid var(--color-border-0);
-  border-radius: var(--radius-lg);
-  padding: 8px 10px 8px 13px;
-  flex: 1 1 0;
-  min-width: 124px;
-  height: 64px;
+  gap: 8px;
+  background: var(--color-surface-0);
+  border: none;
+  border-right: 1px solid var(--color-border-0);
+  border-radius: 0;
+  padding: 0 10px;
+  flex: 1 0 144px;
+  min-width: 144px;
+  height: var(--index-bar-height, 40px);
   overflow: hidden;
   cursor: pointer;
   container-type: inline-size;
-  transition: border-color var(--transition-fast), background var(--transition-fast),
-    box-shadow var(--transition-fast);
+  transition: background var(--transition-fast);
 }
-
-/* 左侧 3px 语义色指示条，取代整卡大面积红/绿染底，降低普涨行情下的视觉噪度 */
-.index-card::before {
+.index-card:last-child {
+  border-right: none;
+}
+/* 选中态：中性底 + 底部 2px 白线（浅色主题黑线），不引入额外色相 */
+.index-card::after {
   content: '';
   position: absolute;
   left: 0;
-  top: 8px;
-  bottom: 8px;
-  width: 3px;
-  border-radius: 0 2px 2px 0;
-  background: var(--color-border-1);
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--color-text-primary);
+  opacity: 0;
   transition: opacity var(--transition-fast);
-}
-.card-up::before {
-  background: var(--color-up);
-}
-.card-down::before {
-  background: var(--color-down);
 }
 
 .index-card:hover {
-  background: var(--color-surface-2);
-  border-color: var(--color-border-1);
+  background: var(--color-surface-hover);
 }
 .index-card:focus-visible {
   outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 .card-selected {
-  border-color: var(--color-accent) !important;
-  background: color-mix(in srgb, var(--color-accent) 7%, var(--color-surface-1));
-  box-shadow: 0 0 0 1px var(--color-accent);
+  background: var(--color-surface-selected);
+}
+.card-selected::after {
+  opacity: 1;
 }
 
 .index-info {
@@ -119,40 +118,50 @@ const prevClose = computed(() => {
   flex-direction: column;
   align-items: flex-start;
   justify-content: center;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
+  white-space: nowrap;
+}
+
+.index-top-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .index-name {
-  font-size: var(--text-xs);
+  font-size: 10.5px;
   font-weight: var(--font-weight-medium);
   color: var(--color-text-secondary);
   white-space: nowrap;
-  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.15;
+}
+
+.index-pct {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: var(--font-weight-medium);
+  line-height: 1.1;
+  flex-shrink: 0;
 }
 
 .index-price {
-  font-size: 1.0625rem;
+  font-size: 12px;
   font-weight: var(--font-weight-bold);
   font-family: var(--font-mono);
-  line-height: 1.25;
-  letter-spacing: -0.01em;
-}
-
-.index-change-row {
-  display: flex;
-  gap: 6px;
-  font-size: var(--text-xs);
-  font-family: var(--font-mono);
   line-height: 1.15;
-  white-space: nowrap;
+  color: var(--color-text-primary);
 }
 
 .index-sparkline {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  opacity: 0.92;
+  opacity: 0.9;
 }
 
 /* 卡片过窄时（窄窗口或启用较多指数）自动隐藏迷你走势，优先保证数字不截断 */

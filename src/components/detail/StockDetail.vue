@@ -1,32 +1,31 @@
 <script setup lang="ts">
-import { ref, computed, watch, onUnmounted } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
-import { useMessage } from 'naive-ui';
-import type { Quote, StockTarget, WatchItem, PeriodType, SubIndicatorType, MainOverlayType } from '@/types';
-import { useQuoteStore } from '@/stores/quote';
-import { useWatchlistStore } from '@/stores/watchlist';
-import { useSettingsStore } from '@/stores/settings';
-import { useMinuteKUnavailable } from '@/composables/minutePeriod';
+// 右侧工作台个股终端：Hero KPI（身份/价格/指标/播报或加自选）→ 顶部横向双列五档盘口
+// （或盘面信息）→ 周期/叠加/副图工具栏 → 全宽图表。HeroBar 不再占全宽顶部行。
+import { ref, computed, watch } from 'vue';
+import type { StockTarget, PeriodType, MainOverlayType } from '@/types';
+import { useWorkspaceStore } from '@/stores/workspace';
 import { useEscapeKey } from '@/composables/useEscapeKey';
-import {
-  cnCategory,
-  formatCode,
-  formatQuoteChange,
-  formatQuotePrice,
-  formatUsExtendedMove,
-  getQuotePrecision,
-} from '@/utils/format';
+import { useSubPaneMode } from '@/composables/useSubPaneMode';
+import { cnCategory } from '@/utils/format';
 import { loadDepthCollapsed, saveDepthCollapsed } from '@/utils/depth';
-import { isSameStockTarget, resolveQuotePollIntervalMs } from '@/utils/stockTarget';
-import { ChevronDown, ChevronUp, Plus, Radio, X } from '@lucide/vue';
-import MarketTag from '@/components/watchlist/MarketTag.vue';
+import { PanelRightClose, PanelRightOpen } from '@lucide/vue';
 import StockSummary from './StockSummary.vue';
 import DepthPanel from './DepthPanel.vue';
 import MinuteChart from './MinuteChart.vue';
 import KLineChart from './KLineChart.vue';
 import ChartSwitcher from './ChartSwitcher.vue';
 import SubIndicatorSwitcher from './SubIndicatorSwitcher.vue';
+import SubPaneModeToggle from './SubPaneModeToggle.vue';
 import MainOverlaySwitcher from './MainOverlaySwitcher.vue';
+import HeroBar from '@/components/layout/HeroBar.vue';
+
+interface QuoteDepthMeta {
+  ready: boolean;
+  weibiText: string;
+  weibiClass: '' | 'up' | 'down';
+  bidPct: number;
+  askPct: number;
+}
 
 const props = defineProps<{
   item: StockTarget;
@@ -36,286 +35,184 @@ const emit = defineEmits<{
   close: [];
 }>();
 
-const quoteStore = useQuoteStore();
-const watchlist = useWatchlistStore();
-const settings = useSettingsStore();
-const message = useMessage();
-
-/** 若标的在自选池中（含预览后刚点加自选），实时关联数据库记录以同步播报开关 */
-const watchedItem = computed<WatchItem | null>(() => {
-  if (props.item.id != null) {
-    return watchlist.itemsById.get(props.item.id) ?? null;
-  }
-  return watchlist.items.find((i) => isSameStockTarget(i, props.item)) ?? null;
-});
-const isWatched = computed(() => watchedItem.value !== null);
-
-const storeQuote = computed(() => quoteStore.getQuote(props.item.code, props.item.market));
-const previewQuote = ref<Quote | null>(null);
-const quote = computed(() => storeQuote.value ?? previewQuote.value);
-
+const workspace = useWorkspaceStore();
+const quote = computed(() => workspace.stockQuote);
+const watchedItem = computed(() => workspace.watchedItem);
 const displayName = computed(
-  () => watchedItem.value?.name || props.item.name || quote.value?.name || props.item.code,
+  () =>
+    watchedItem.value?.name
+    || props.item.name
+    || quote.value?.name
+    || props.item.code,
 );
+
+/** 五档只对 A 股个股/ETF 等非指数标的开放；港美股无对应深度接口。 */
 const hasDepth = computed(
-  () => props.item.market === 'CN' && cnCategory(props.item.code) !== 'ZS',
+  () => props.item.market.toUpperCase() === 'CN' && cnCategory(props.item.code) !== 'ZS',
 );
 
 const activePeriod = ref<PeriodType>('minute');
-const activeSubIndicator = ref<SubIndicatorType>('VOL');
 const activeMainOverlay = ref<MainOverlayType>('MA');
-/** 允许用户一键收起五档盘口以获得更大图表视野，并记住偏好 */
+const {
+  activeSubIndicator,
+  dualSubPane,
+  setActiveSubIndicator,
+  setDualSubPane,
+} = useSubPaneMode();
+
+/** 顶部盘口区可折叠并记住偏好（复用 DEPTH_COLLAPSED_STORAGE_KEY）。 */
 const depthCollapsed = ref(loadDepthCollapsed());
-const addingToWatchlist = ref(false);
-
-useMinuteKUnavailable(activePeriod);
-useEscapeKey(() => emit('close'));
-
-// ── 非自选（临时预览）标的按需轮询实时报价 ──
-// 自选池内的标的由后端 Scheduler 统一推送到 quoteStore；临时预览标的不会写入自选与缓存，
-// 在此按需拉取单股报价，一旦加入自选且 Scheduler 推回首帧后自动停轮询。
-let quoteTimer: ReturnType<typeof setInterval> | null = null;
-let quoteEpoch = 0;
-
-function stopPreviewQuotePoll() {
-  if (quoteTimer !== null) {
-    clearInterval(quoteTimer);
-    quoteTimer = null;
-  }
-}
-
-async function fetchPreviewQuote() {
-  const epoch = quoteEpoch;
-  try {
-    const res = await invoke<Quote | null>('get_stock_quote', {
-      code: props.item.code,
-      market: props.item.market,
-    });
-    if (epoch !== quoteEpoch) return;
-    if (res) previewQuote.value = res;
-  } catch (e) {
-    if (epoch !== quoteEpoch) return;
-    console.warn('[StockDetail] get_stock_quote failed:', e);
-  }
-}
-
-function syncPreviewQuotePoll() {
-  stopPreviewQuotePoll();
-  if (storeQuote.value) return;
-  void fetchPreviewQuote();
-  quoteTimer = setInterval(
-    () => void fetchPreviewQuote(),
-    resolveQuotePollIntervalMs(props.item.market),
-  );
-}
+const rightTab = ref<'depth' | 'info'>(hasDepth.value ? 'depth' : 'info');
+const depthMeta = ref<QuoteDepthMeta | null>(null);
 
 watch(
-  () => [props.item.code, props.item.market, settings.activeDatasource, storeQuote.value != null] as const,
-  ([code, market, ds, hasStoreQuote], prev) => {
-    const targetChanged = !prev || prev[0] !== code || prev[1] !== market || prev[2] !== ds;
-    if (targetChanged) {
-      quoteEpoch += 1;
-      previewQuote.value = null;
-    }
-    if (hasStoreQuote) {
-      stopPreviewQuotePoll();
-    } else {
-      syncPreviewQuotePoll();
-    }
+  () => [props.item.code, props.item.market],
+  () => {
+    rightTab.value = hasDepth.value ? 'depth' : 'info';
+    depthMeta.value = null;
   },
-  { immediate: true },
 );
 
-onUnmounted(() => {
-  quoteEpoch += 1;
-  stopPreviewQuotePoll();
-});
-
-const changePct = computed(() => quote.value?.regular_change_pct ?? quote.value?.change_pct ?? null);
-const isUp = computed(() => (quote.value ? (changePct.value ?? quote.value.change_pct) >= 0 : true));
-
-const heroPrice = computed(() => {
+/** 分时兜底昨收：实时价 - 涨跌额。 */
+const prevClose = computed(() => {
   const q = quote.value;
-  if (!q) return '--';
-  return formatQuotePrice(q.price, props.item.market, '--', getQuotePrecision(props.item.code, q.price));
+  if (!q || !Number.isFinite(q.change)) return undefined;
+  const value = q.price - q.change;
+  return value > 0 ? value : undefined;
 });
-
-const heroChange = computed(() => {
-  const q = quote.value;
-  if (!q) return '--';
-  return formatQuoteChange(q.change, props.item.market, '--', getQuotePrecision(props.item.code, q.change));
-});
-
-const heroPct = computed(() => {
-  const pct = changePct.value;
-  if (pct == null) return '--';
-  return `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
-});
-
-const extendedMove = computed(() => {
-  const q = quote.value;
-  if (!q) return null;
-  return formatUsExtendedMove(
-    q.market_phase,
-    q.market,
-    q.pre_market_change_pct,
-    q.post_market_change_pct,
-    q.overnight_change_pct,
-  );
-});
-
-function toggleTickerEnabled() {
-  if (!watchedItem.value) return;
-  void watchlist.setTickerEnabled(watchedItem.value.id, !watchedItem.value.ticker_enabled);
-}
 
 function toggleDepthCollapsed() {
   depthCollapsed.value = !depthCollapsed.value;
   saveDepthCollapsed(depthCollapsed.value);
 }
 
-async function handleAddToWatchlist() {
-  if (addingToWatchlist.value || isWatched.value) return;
-  const targetGroupId = watchlist.groups.some((g) => g.id === watchlist.activeGroupId)
-    ? watchlist.activeGroupId
-    : watchlist.defaultGroupId;
-  addingToWatchlist.value = true;
-  try {
-    await watchlist.addStock(
-      props.item.code,
-      props.item.market,
-      displayName.value,
-      [targetGroupId],
-    );
-    if (watchlist.error) {
-      message.error(watchlist.error);
-      return;
-    }
-    const groupName = watchlist.groupName(targetGroupId);
-    message.success(
-      groupName ? `已将「${displayName.value}」加入「${groupName}」` : `已添加「${displayName.value}」`,
-    );
-  } catch (e) {
-    message.error(`添加失败: ${e}`);
-  } finally {
-    addingToWatchlist.value = false;
-  }
+function setRightTab(tab: 'depth' | 'info') {
+  rightTab.value = tab;
 }
+
+function onDepthMeta(meta: QuoteDepthMeta) {
+  depthMeta.value = meta;
+}
+
+useEscapeKey(() => emit('close'));
 </script>
 
 <template>
-  <aside class="stock-detail" aria-label="个股详情">
-    <!-- Hero Quote Header -->
-    <div class="detail-header">
-      <div class="detail-identity">
-        <div class="detail-title-row">
-          <MarketTag :code="item.code" :market="item.market" :category="cnCategory(item.code)" />
-          <span class="detail-name">{{ displayName }}</span>
-          <span class="detail-code tabular-nums">{{ formatCode(item.code) }}</span>
+  <div
+    class="stock-detail"
+    :class="{ 'depth-collapsed': depthCollapsed, 'no-depth': !hasDepth }"
+    aria-label="个股盘口与图表"
+  >
+    <HeroBar />
+
+    <div v-if="hasDepth || quote" class="quote-panel">
+      <div class="quote-head">
+        <div class="quote-tabs" role="tablist" aria-label="顶部盘口区视图">
+          <button
+            v-if="hasDepth"
+            type="button"
+            role="tab"
+            class="side-tab"
+            :class="{ active: rightTab === 'depth' }"
+            :aria-selected="rightTab === 'depth'"
+            @click="setRightTab('depth')"
+          >
+            五档盘口
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="side-tab"
+            :class="{ active: rightTab === 'info' || !hasDepth }"
+            :aria-selected="rightTab === 'info' || !hasDepth"
+            @click="setRightTab('info')"
+          >
+            盘面信息
+          </button>
           <span
-            v-if="!isWatched"
-            class="preview-badge"
-            title="当前仅为临时看图，未加入自选列表"
-          >未加自选</span>
+            v-if="hasDepth && rightTab === 'depth' && !depthCollapsed"
+            class="sidebar-live"
+            title="五档盘口每 3 秒自动刷新"
+          >实时 3s</span>
         </div>
 
-        <div class="detail-quote-row">
-          <span class="hero-price tabular-nums" :class="quote ? (isUp ? 'up' : 'down') : ''">
-            {{ heroPrice }}
+        <div
+          v-if="hasDepth && rightTab === 'depth' && !depthCollapsed && depthMeta?.ready"
+          class="quote-meta"
+          aria-label="买卖盘统计"
+        >
+          <span class="qm-item">
+            委比
+            <strong class="tabular-nums" :class="depthMeta.weibiClass">{{ depthMeta.weibiText }}</strong>
           </span>
-          <span
-            v-if="quote"
-            class="hero-delta tabular-nums"
-            :class="isUp ? 'up' : 'down'"
-          >{{ heroChange }}</span>
-          <span
-            v-if="quote"
-            class="hero-pct-pill tabular-nums"
-            :class="isUp ? 'up' : 'down'"
-          >{{ heroPct }}</span>
-          <span
-            v-if="extendedMove"
-            class="hero-ext-move tabular-nums"
-            :title="extendedMove.text"
-          >{{ extendedMove.text }}</span>
+          <span class="qm-dot" aria-hidden="true">·</span>
+          <span class="qm-item">
+            买 <strong class="tabular-nums">{{ depthMeta.bidPct.toFixed(1) }}%</strong>
+          </span>
+          <span class="qm-slash" aria-hidden="true">/</span>
+          <span class="qm-item">
+            卖 <strong class="tabular-nums">{{ depthMeta.askPct.toFixed(1) }}%</strong>
+          </span>
+        </div>
+
+        <div class="quote-head-actions">
+          <button
+            type="button"
+            class="pane-icon-btn"
+            :class="{ active: depthCollapsed }"
+            :title="depthCollapsed ? '展开盘口 / 盘面信息' : '收起盘口 / 盘面信息，放大图表'"
+            :aria-label="depthCollapsed ? '展开盘口与盘面信息' : '收起盘口与盘面信息'"
+            :aria-pressed="depthCollapsed"
+            @click="toggleDepthCollapsed"
+          >
+            <PanelRightOpen v-if="depthCollapsed" :size="13" aria-hidden="true" />
+            <PanelRightClose v-else :size="13" aria-hidden="true" />
+          </button>
         </div>
       </div>
 
-      <div class="detail-actions">
-        <button
-          v-if="watchedItem"
-          type="button"
-          class="detail-action-btn"
-          :class="{ active: watchedItem.ticker_enabled }"
-          :aria-pressed="watchedItem.ticker_enabled"
-          :title="watchedItem.ticker_enabled ? '已在行情条轮播中，点击移出' : '加入桌面行情条轮播'"
-          @click="toggleTickerEnabled"
-        >
-          <Radio :size="12" aria-hidden="true" />
-          <span>{{ watchedItem.ticker_enabled ? '播报中' : '播报' }}</span>
-        </button>
-
-        <button
-          v-else
-          type="button"
-          class="detail-action-btn detail-add-btn"
-          :disabled="addingToWatchlist"
-          title="将此标的加入当前自选分组"
-          @click="handleAddToWatchlist"
-        >
-          <Plus :size="12" aria-hidden="true" />
-          <span>{{ addingToWatchlist ? '添加中...' : '加自选' }}</span>
-        </button>
-
-        <button
-          v-if="hasDepth"
-          type="button"
-          class="detail-action-btn depth-toggle-btn"
-          :title="depthCollapsed ? '展开五档盘口' : '收起五档盘口，放大图表'"
-          @click="toggleDepthCollapsed"
-        >
-          <span>五档</span>
-          <ChevronUp v-if="!depthCollapsed" :size="12" aria-hidden="true" />
-          <ChevronDown v-else :size="12" aria-hidden="true" />
-        </button>
-
-        <button
-          type="button"
-          class="detail-close"
-          aria-label="关闭详情"
-          title="关闭详情 (Esc)"
-          @click="emit('close')"
-        >
-          <X :size="15" aria-hidden="true" />
-        </button>
+      <div v-if="!depthCollapsed" class="quote-body">
+        <div v-if="hasDepth && rightTab === 'depth'" class="depth-body">
+          <DepthPanel
+            :code="item.code"
+            :market="item.market"
+            @meta="onDepthMeta"
+          />
+        </div>
+        <div v-else class="info-body">
+          <StockSummary v-if="quote" :quote="quote" />
+          <div v-else class="quote-placeholder">等待盘面数据...</div>
+        </div>
       </div>
     </div>
 
-    <!-- Single-row compact summary -->
-    <StockSummary v-if="quote" :quote="quote" />
-
-    <!-- Main body: Chart + Compact Order Book -->
-    <div class="detail-body">
-      <div class="detail-chart-pane">
-        <div class="chart-toolbar">
-          <div class="chart-toolbar-group">
-            <ChartSwitcher v-model="activePeriod" />
-            <MainOverlaySwitcher
-              v-if="activePeriod !== 'minute'"
-              v-model="activeMainOverlay"
-            />
-          </div>
+    <div class="terminal-main">
+      <div class="chart-toolbar">
+        <div class="ct-left">
+          <ChartSwitcher v-model="activePeriod" />
+        </div>
+        <div v-if="activePeriod !== 'minute'" class="ct-right">
+          <MainOverlaySwitcher v-model="activeMainOverlay" />
+          <span class="ct-sep" aria-hidden="true"></span>
           <SubIndicatorSwitcher
-            v-if="activePeriod !== 'minute'"
-            v-model="activeSubIndicator"
+            :model-value="activeSubIndicator"
+            @update:model-value="setActiveSubIndicator"
+          />
+          <span class="ct-sep" aria-hidden="true"></span>
+          <SubPaneModeToggle
+            :model-value="dualSubPane"
+            @update:model-value="setDualSubPane"
           />
         </div>
+      </div>
+
+      <div class="chart-host">
         <MinuteChart
           v-if="activePeriod === 'minute'"
           :code="item.code"
           :market="item.market"
           :name="displayName"
-          :prev-close="quote ? quote.price - quote.change : undefined"
+          :prev-close="prevClose"
         />
         <KLineChart
           v-else
@@ -324,180 +221,125 @@ async function handleAddToWatchlist() {
           :name="displayName"
           :period="activePeriod"
           :sub-indicator="activeSubIndicator"
+          :dual-sub-pane="dualSubPane"
           :main-overlay="activeMainOverlay"
         />
       </div>
-
-      <DepthPanel
-        v-if="hasDepth && !depthCollapsed"
-        class="detail-depth-pane"
-        :code="item.code"
-        :market="item.market"
-        :current-price="quote?.price ?? null"
-        :is-up="quote ? isUp : undefined"
-      />
     </div>
-  </aside>
+  </div>
 </template>
 
 <style scoped>
-/* 宽屏默认：右侧常驻滑出抽屉，宽度由 WatchlistTable 的拖拽手柄通过 --detail-drawer-width 控制 */
 .stock-detail {
-  flex: 0 0 var(--detail-drawer-width, 520px);
-  height: 100%;
+  flex: 1;
+  width: 100%;
   min-width: 0;
   min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  background: var(--color-surface-1);
-  padding: 10px 14px 12px;
   overflow: hidden;
+  background: var(--color-surface-0);
 }
 
-.detail-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.detail-identity {
+/* ── 顶部盘口 / 盘面信息：全宽横条，默认展开高度约 130px ── */
+.quote-panel {
+  flex: 0 0 auto;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  min-width: 0;
+  background: var(--color-surface-0);
 }
-
-.detail-title-row {
+.quote-head {
+  height: 28px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 8px 0 12px;
+  background: var(--color-surface-0);
+}
+.quote-tabs {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 100%;
   min-width: 0;
 }
-.detail-name {
-  font-size: 15px;
-  font-weight: var(--font-weight-semibold);
-  color: var(--color-text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.detail-code {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--color-text-tertiary);
-  flex-shrink: 0;
-}
-.preview-badge {
-  font-size: 10px;
-  line-height: 16px;
-  padding: 0 5px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-2);
-  border: 1px solid var(--color-border-0);
-  color: var(--color-text-tertiary);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.detail-quote-row {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.hero-price {
-  font-family: var(--font-mono);
-  font-size: 1.25rem;
-  font-weight: var(--font-weight-bold);
-  line-height: 1.1;
-  color: var(--color-text-primary);
-}
-.hero-delta {
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  font-weight: var(--font-weight-medium);
-}
-.hero-pct-pill {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-semibold);
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-}
-.hero-pct-pill.up {
-  background: var(--color-up-bg);
-  color: var(--color-up);
-}
-.hero-pct-pill.down {
-  background: var(--color-down-bg);
-  color: var(--color-down);
-}
-.hero-ext-move {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--color-accent);
-}
-.up { color: var(--color-up); }
-.down { color: var(--color-down); }
-
-.detail-actions {
+.side-tab {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--transition-fast);
 }
-.detail-action-btn {
+.side-tab:hover { color: var(--color-text-secondary); }
+.side-tab.active {
+  color: var(--color-text-primary);
+  font-weight: 600;
+}
+.side-tab:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+.sidebar-live {
+  display: inline-flex;
+  align-items: center;
+  color: var(--color-text-tertiary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.sidebar-live::before {
+  content: '·';
+  margin-right: 3px;
+  color: var(--color-text-tertiary);
+}
+
+.quote-meta {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--color-border-0);
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-2);
-  color: var(--color-text-secondary);
-  font-family: var(--font-sans);
-  font-size: var(--text-xs);
-  cursor: pointer;
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--color-text-tertiary);
+  font-size: 10.5px;
+  line-height: 1;
   white-space: nowrap;
-  transition: color var(--transition-fast), border-color var(--transition-fast),
-    background var(--transition-fast);
 }
-.detail-action-btn:hover {
+.qm-item strong {
   color: var(--color-text-primary);
-  border-color: var(--color-border-1);
+  font-family: var(--font-mono);
+  font-weight: 600;
+  margin-left: 2px;
 }
-.detail-action-btn.active {
-  background: var(--color-accent-dim);
-  border-color: color-mix(in srgb, var(--color-accent) 35%, transparent);
-  color: var(--color-accent);
-  font-weight: var(--font-weight-medium);
-}
-.detail-action-btn.detail-add-btn {
-  background: var(--color-accent-dim);
-  border-color: color-mix(in srgb, var(--color-accent) 40%, var(--color-border-0));
-  color: var(--color-accent);
-  font-weight: var(--font-weight-medium);
-}
-.detail-action-btn.detail-add-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--color-accent) 18%, transparent);
-  border-color: var(--color-accent);
-  color: var(--color-accent);
-}
-.detail-action-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
-.detail-close {
+.qm-item strong.up { color: var(--color-up); }
+.qm-item strong.down { color: var(--color-down); }
+.qm-dot,
+.qm-slash { color: var(--color-border-2); }
+.quote-head-actions {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
+  flex-shrink: 0;
+  margin-left: 1px;
+}
+.pane-icon-btn {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -505,70 +347,100 @@ async function handleAddToWatchlist() {
   cursor: pointer;
   transition: background var(--transition-fast), color var(--transition-fast);
 }
-.detail-close:hover {
-  background: var(--color-surface-2);
+.pane-icon-btn:hover,
+.pane-icon-btn.active {
+  background: var(--color-surface-3);
   color: var(--color-text-primary);
 }
+.pane-icon-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
 
-.detail-body {
+.quote-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-surface-0);
+}
+.depth-body { display: flex; min-width: 0; }
+.info-body {
+  min-height: 0;
+  max-height: 150px;
+  overflow-y: auto;
+  padding: 4px 12px 8px;
+  background: var(--color-surface-0);
+}
+.quote-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 60px;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+}
+
+/* ── 图表：工具栏 + 自适应填满剩余高度的图区 ── */
+.terminal-main {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  overflow: hidden;
+  background: var(--color-surface-0);
 }
-
-.detail-chart-pane {
-  flex: 1;
-  min-width: 0;
-  min-height: 150px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
 .chart-toolbar {
+  min-height: 32px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
   flex-wrap: wrap;
-  flex-shrink: 0;
+  gap: 2px 8px;
+  padding: 3px 10px 3px 8px;
+  border-top: 1px solid var(--color-border-1);
+  border-bottom: 1px solid var(--color-border-0);
+  background: var(--color-surface-0);
 }
-
-.chart-toolbar-group {
+.ct-left,
+.ct-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.ct-right { margin-left: auto; }
+.ct-sep {
+  width: 1px;
+  height: 13px;
+  margin: 0 3px;
+  flex-shrink: 0;
+  background: var(--color-border-2);
 }
 
-/* 窄窗口回落：详情退回底部横向分栏，左侧竖排盘口、右侧图表 */
+.chart-host {
+  flex: 1;
+  min-width: 0;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+  background: var(--color-surface-0);
+}
+
 @media (max-width: 1039px) {
-  .stock-detail {
-    flex: 0 1 auto;
-    width: 100%;
-    height: clamp(260px, 52vh, 520px);
-    border-left: none;
-    border-top: 1px solid var(--color-border-0);
-  }
-  .detail-body {
-    flex-direction: row;
-    gap: 12px;
-  }
-  .detail-depth-pane {
-    order: -1;
-    width: 224px;
-    overflow-y: auto;
-  }
+  .chart-toolbar { padding: 3px 8px; }
+  .quote-meta { font-size: 10px; gap: 3px; }
 }
-
 @media (max-height: 820px) {
-  .stock-detail {
-    padding: 8px 12px 10px;
-    gap: 6px;
-  }
-  .hero-price {
-    font-size: 1.125rem;
+  .quote-head { height: 26px; }
+  .chart-toolbar {
+    min-height: 29px;
+    padding-top: 2px;
+    padding-bottom: 2px;
   }
 }
 </style>

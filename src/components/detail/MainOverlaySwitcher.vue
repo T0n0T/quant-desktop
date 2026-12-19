@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { MainOverlayType } from '@/types';
 
-defineProps<{
+const props = defineProps<{
   modelValue: MainOverlayType;
 }>();
 
@@ -9,9 +9,9 @@ const emit = defineEmits<{
   'update:modelValue': [value: MainOverlayType];
 }>();
 
-const overlays: { key: MainOverlayType; label: string }[] = [
-  { key: 'MA', label: '均线' },
-  { key: 'BOLL', label: 'BOLL' },
+const overlays: { key: MainOverlayType; label: string; title: string }[] = [
+  { key: 'MA', label: 'MA', title: '均线' },
+  { key: 'BOLL', label: 'BOLL', title: '布林带' },
 ];
 </script>
 
@@ -20,10 +20,12 @@ const overlays: { key: MainOverlayType; label: string }[] = [
     <button
       v-for="tab in overlays"
       :key="tab.key"
+      type="button"
       role="tab"
-      :aria-selected="modelValue === tab.key"
-      class="switcher-tab"
-      :class="{ active: modelValue === tab.key }"
+      :title="tab.title"
+      :aria-selected="props.modelValue === tab.key"
+      class="indicator-chip"
+      :class="{ active: props.modelValue === tab.key }"
       @click="emit('update:modelValue', tab.key)"
     >
       {{ tab.label }}
@@ -33,33 +35,36 @@ const overlays: { key: MainOverlayType; label: string }[] = [
 
 <style scoped>
 .main-overlay-switcher {
-  display: flex;
+  display: inline-flex;
+  align-items: center;
   gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-2);
 }
-
-.switcher-tab {
-  padding: 3px 12px;
+.indicator-chip {
+  height: 21px;
+  padding: 0 7px;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
   font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
-  transition: all var(--transition-fast);
-  line-height: 1.4;
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
-
-.switcher-tab:hover {
-  color: var(--color-text-secondary);
+.indicator-chip:hover {
+  color: var(--color-text-primary);
+  background: var(--color-surface-2);
 }
-
-.switcher-tab.active {
-  background: var(--color-accent-dim);
-  color: var(--color-accent);
-  font-weight: var(--font-weight-medium);
+.indicator-chip.active {
+  color: var(--color-text-primary);
+  background: var(--color-surface-3);
+  font-weight: 600;
+}
+.indicator-chip:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
 }
 </style>
