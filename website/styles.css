@@ -189,7 +189,7 @@ img {
 }
 
 /* <picture> 只是个格式协商的外壳，不该参与布局 —— 否则它会成为 grid/flex
-   的子项，把 .feature__media--pair 的列宽和图片尺寸
+   的子项，把 .ticker-runway 的 place-items 和 .feature__media--grid 的列宽
    都算错一层。display:contents 让它从盒树里消失，里面的 <img> 回到原来的
    位置，`.xxx img` 这些选择器也照旧命中。 */
 picture {
@@ -727,7 +727,7 @@ button {
 }
 
 /* ── Hero 轮播 ──
-   一次显示一张，靠 transform 平移。两张主界面截图都是 2057×1466，宽高比一致，
+   一次显示一张，靠 transform 平移。五张截图都是 2057×1466，宽高比一致，
    轨道高度因此在任何一页都相同 —— 切换不会推着下面的内容跳。 */
 .carousel {
   position: relative;
@@ -1048,14 +1048,6 @@ button {
   order: -1;
 }
 
-.feature--single {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.feature--single .feature__text {
-  max-width: 760px;
-}
-
 .feature__tag {
   display: inline-block;
   padding: 4px 10px;
@@ -1127,7 +1119,7 @@ button {
 .feature__media img {
   width: 100%;
   /* 预留宽高比：这些图是 lazy 的，不预留的话每张加载完都会把下面的内容
-     顶下去一次（CLS）。夜间/日间主界面截图都是 2057×1466。 */
+     顶下去一次（CLS）。功能截图都是 2057×1466。 */
   aspect-ratio: 2057 / 1466;
   border-radius: var(--radius-md);
   border: 1px solid var(--hairline);
@@ -1135,7 +1127,7 @@ button {
   background: var(--surface-1);
 }
 
-/* 夜间 / 日间两张主界面并排 */
+/* 两张并排的截图；同一列下方还可以再放一张通栏的 */
 .feature__media--pair {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1147,6 +1139,36 @@ button {
   color: var(--text-2);
   font-size: 0.82rem;
   text-align: center;
+}
+
+/* 行情条截图只有 345×114（230 CSS px @1.5x），按原尺寸嵌在框里，拉伸会糊 */
+.ticker-runway {
+  display: grid;
+  gap: var(--space-4);
+  padding: var(--space-6);
+  border: 1px dashed var(--hairline-strong);
+  border-radius: var(--radius-md);
+  background: var(--card-fill);
+  box-shadow: var(--sheen);
+  place-items: center;
+}
+
+.ticker-runway__label {
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.ticker-runway img {
+  width: auto;
+  max-width: 100%;
+  /* 行情条截图是 345×114，不是上面那条 2057:1466 —— 必须关掉继承来的比例 */
+  aspect-ratio: auto;
+  border: none;
+  box-shadow: var(--shadow-md);
+  border-radius: 8px;
 }
 
 /* ── 表（轮询状态 / 技术栈） ── */
