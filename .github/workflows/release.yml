@@ -131,9 +131,10 @@ jobs:
 
       - name: Upload portable zip to release
         if: matrix.platform == 'windows-latest'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-          make_latest: false
-          files: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/quant-desktop_*_x64-portable.zip
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $files = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/quant-desktop_*_x64-portable.zip"
+          if (-not $files) { throw "Portable ZIP was not created." }
+          gh release upload "${{ github.ref_name }}" $files.FullName --repo "${{ github.repository }}" --clobber
