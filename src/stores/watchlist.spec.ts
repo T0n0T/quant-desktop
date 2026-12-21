@@ -250,6 +250,43 @@ describe('IPC 参数拼写', () => {
     expect(store.items.map((i) => i.code)).toEqual(['a', 'b']);
     expect(store.error).toBeNull();
   });
+
+  it('updateWatchesGroupsBulk 传 camelCase 参数并重拉快照', async () => {
+    const store = await load(
+      snapshot([item(1, 'a'), item(2, 'b')], [group(1, '自选股', [1, 2]), group(2, '科技', [])]),
+    );
+    invokeMock.mockClear();
+    invokeMock.mockResolvedValueOnce(undefined); // update_watches_groups_bulk
+    invokeMock.mockResolvedValueOnce(
+      snapshot([item(1, 'a'), item(2, 'b')], [group(1, '自选股', []), group(2, '科技', [1, 2])]),
+    );
+
+    await store.updateWatchesGroupsBulk([1, 2], [2], [1]);
+
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual([
+      'update_watches_groups_bulk',
+      'get_watchlist',
+    ]);
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'update_watches_groups_bulk', {
+      ids: [1, 2],
+      addGroupIds: [2],
+      removeGroupIds: [1],
+    });
+  });
+
+  it('updateWatchesGroupsBulk 无变更时短路，失败时抛错且不置全局错误', async () => {
+    const store = await load(
+      snapshot([item(1, 'a')], [group(1, '自选股', [1])]),
+    );
+    invokeMock.mockClear();
+
+    await store.updateWatchesGroupsBulk([1], [], []);
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    invokeMock.mockRejectedValueOnce(new Error('orphan rejected'));
+    await expect(store.updateWatchesGroupsBulk([1], [], [1])).rejects.toThrow('orphan rejected');
+    expect(store.error).toBeNull();
+  });
 });
 
 describe('setTickerEnabled 的乐观更新', () => {

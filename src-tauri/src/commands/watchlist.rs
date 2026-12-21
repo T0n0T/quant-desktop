@@ -115,6 +115,27 @@ pub fn set_watch_groups(
     Ok(())
 }
 
+/// 批量增量编辑多只自选的分组归属（单事务原子提交，广播一次变更事件）。
+#[tauri::command]
+pub fn update_watches_groups_bulk(
+    app_handle: tauri::AppHandle,
+    db: State<'_, Arc<Database>>,
+    ids: Vec<i64>,
+    add_group_ids: Vec<i64>,
+    remove_group_ids: Vec<i64>,
+) -> Result<(), String> {
+    db.update_watches_groups_bulk(&ids, &add_group_ids, &remove_group_ids)
+        .map_err(|e| db_error("update_watches_groups_bulk", e))?;
+    emit_or_warn(&app_handle, "watchlist-changed", ());
+    log::info!(
+        "[watchlist] bulk updated groups for {} watch(es): +{:?} -{:?}",
+        ids.len(),
+        add_group_ids,
+        remove_group_ids
+    );
+    Ok(())
+}
+
 // ── 组内排序 ──
 // 全部按 (group_id, watch_id) 定位:多归属下同一只股票在不同分组里位置不同，
 // 只给 watch_id 无法确定该动哪个分组。

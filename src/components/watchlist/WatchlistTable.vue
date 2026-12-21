@@ -36,6 +36,7 @@ import {
   saveDrawerWidth,
 } from '@/utils/splitPane';
 import AddStockDialog from './AddStockDialog.vue';
+import BatchGroupsDialog from './BatchGroupsDialog.vue';
 import ImportWatchlistDialog from './ImportWatchlistDialog.vue';
 import DeleteStockDialog from './DeleteStockDialog.vue';
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue';
@@ -689,6 +690,22 @@ function batchSetTicker(enabled: boolean) {
 }
 
 const pendingBatchDelete = ref<WatchItem[] | null>(null);
+const pendingBatchGroups = ref<WatchItem[] | null>(null);
+
+function requestBatchGroups(items: WatchItem[] = selectedItems.value) {
+  if (items.length === 0) return;
+  showCtxMenu.value = false;
+  pendingBatchGroups.value = items.slice();
+}
+
+function handleBatchGroupsSaved(payload: { count: number; addCount: number; removeCount: number }) {
+  pendingBatchGroups.value = null;
+  if (payload.count === 0) {
+    message.info('所选标的已在目标分组中，无需变更');
+    return;
+  }
+  message.success(`已更新 ${payload.count} 只自选的分组归属`);
+}
 
 function requestBatchDelete(items: WatchItem[] = selectedItems.value) {
   if (items.length === 0) return;
@@ -818,6 +835,7 @@ function handleArrowNav(e: KeyboardEvent) {
     || showImportDialog.value
     || pendingDelete.value
     || pendingBatchDelete.value !== null
+    || pendingBatchGroups.value !== null
     || showCtxMenu.value
     || sortMenuOpen.value
   ) return;
@@ -1114,7 +1132,7 @@ function handleContextMenu(e: MouseEvent, row: WatchItem) {
   if (rowPress || rowDrag.value || rowReorderPending.value) return;
   const menuW = 224;
   const isBatch = selectedIdSet.value.has(row.id) && selectedCount.value > 1;
-  const menuH = isBatch ? 110 : 260;
+  const menuH = isBatch ? 146 : 260;
   ctxX.value = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW));
   ctxY.value = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH));
   ctxItem.value = row;
@@ -1187,6 +1205,7 @@ const ctxOptions = computed<DropdownOption[]>(() => {
   if (ctxBatch.value) {
     const count = ctxItems.value.length;
     return [
+      { label: `编辑分组（${count} 只）`, key: 'batch:groups', icon: iconFolder },
       { label: `删除所选 ${count} 只自选`, key: 'batch:delete', icon: iconDelete },
       { type: 'divider', key: 'bd2' },
       { label: '取消选择', key: 'clear-selection', icon: checkMark },
@@ -1266,6 +1285,9 @@ async function handleCtxSelect(key: string) {
   }
 
   switch (key) {
+    case 'batch:groups':
+      requestBatchGroups(selectedItems.value);
+      break;
     case 'batch:delete':
       requestBatchDelete(selectedItems.value);
       break;
@@ -1374,6 +1396,13 @@ defineExpose({
         </button>
         <button
           type="button"
+          class="selection-action"
+          @click="requestBatchGroups()"
+        >
+          编辑分组
+        </button>
+        <button
+          type="button"
           class="selection-action danger"
           @click="requestBatchDelete()"
         >
@@ -1469,6 +1498,12 @@ defineExpose({
 
     <AddStockDialog v-model:show="showAddDialog" @preview-stock="selectStock" />
     <ImportWatchlistDialog v-model:show="showImportDialog" />
+    <BatchGroupsDialog
+      :show="pendingBatchGroups !== null"
+      :items="pendingBatchGroups ?? []"
+      @close="pendingBatchGroups = null"
+      @saved="handleBatchGroupsSaved"
+    />
     <DeleteStockDialog
       :stock-name="pendingDelete?.name ?? null"
       :groups="pendingGroups"

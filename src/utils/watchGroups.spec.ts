@@ -4,7 +4,13 @@
 // 它们直接决定用户敢不敢按下删除 —— 名单是「删了会丢东西吗」的唯一依据，
 // 分错一只就会让人误判。
 import { describe, expect, it } from 'vitest';
-import { computeGroupRemovalImpact, type GroupLike } from './watchGroups';
+import {
+  computeBatchGroupChanges,
+  computeGroupRemovalImpact,
+  nextBatchGroupAction,
+  summarizeBatchGroupMembership,
+  type GroupLike,
+} from './watchGroups';
 
 function g(id: number, name: string, watch_ids: number[]): GroupLike {
   return { id, name, watch_ids };
@@ -68,5 +74,78 @@ describe('computeGroupRemovalImpact', () => {
         new Set(groups.find((x) => x.id === target)!.watch_ids).size,
       );
     }
+  });
+});
+
+describe('batch group helpers', () => {
+  it('summarizeBatchGroupMembership 正确识别 all / some / none 并去重目标', () => {
+    const groups = [
+      g(1, '自选股', [1, 2, 3]),
+      g(2, '科技', [1, 9]),
+      g(3, '银行', [2]),
+      g(4, '新能源', []),
+    ];
+    expect(summarizeBatchGroupMembership(groups, [1, 2, 1])).toEqual([
+      { groupId: 1, name: '自选股', totalCount: 2, memberCount: 2, initialState: 'all' },
+      { groupId: 2, name: '科技', totalCount: 2, memberCount: 1, initialState: 'some' },
+      { groupId: 3, name: '银行', totalCount: 2, memberCount: 1, initialState: 'some' },
+      { groupId: 4, name: '新能源', totalCount: 2, memberCount: 0, initialState: 'none' },
+    ]);
+  });
+
+  it('nextBatchGroupAction 按初始状态做三态循环', () => {
+    expect(nextBatchGroupAction('all', 'keep')).toBe('remove');
+    expect(nextBatchGroupAction('all', 'remove')).toBe('keep');
+
+    expect(nextBatchGroupAction('none', 'keep')).toBe('add');
+    expect(nextBatchGroupAction('none', 'add')).toBe('keep');
+
+    expect(nextBatchGroupAction('some', 'keep')).toBe('add');
+    expect(nextBatchGroupAction('some', 'add')).toBe('remove');
+    expect(nextBatchGroupAction('some', 'remove')).toBe('keep');
+  });
+
+  it('computeBatchGroupChanges 仅改动显式操作过的组，并准确识别孤儿风险', () => {
+    const groups = [
+      g(1, '自选股', [1, 2]),
+      g(2, '科技', [1]),
+      g(3, '新能源', []),
+    ];
+
+    // 只加入「新能源」：不改动「自选股」与「科技」
+    expect(computeBatchGroupChanges(groups, [1, 2], { 3: 'add' })).toEqual({
+      addGroupIds: [3],
+      removeGroupIds: [],
+      orphanWatchIds: [],
+      affectedWatchCount: 2,
+      hasChanges: true,
+    });
+
+    // 仅移出「自选股」：2 将变成 0 分组
+    expect(computeBatchGroupChanges(groups, [1, 2], { 1: 'remove' })).toEqual({
+      addGroupIds: [],
+      removeGroupIds: [1],
+      orphanWatchIds: [2],
+      affectedWatchCount: 2,
+      hasChanges: true,
+    });
+
+    // 移出「自选股」同时加入「新能源」：无孤儿
+    expect(computeBatchGroupChanges(groups, [1, 2], { 1: 'remove', 3: 'add' })).toEqual({
+      addGroupIds: [3],
+      removeGroupIds: [1],
+      orphanWatchIds: [],
+      affectedWatchCount: 2,
+      hasChanges: true,
+    });
+
+    // 忽略已不存在的分组 id，并准确计算受影响数（1 已在「科技」，只有 2 受影响）
+    expect(computeBatchGroupChanges(groups, [1, 2], { 2: 'add', 999: 'remove' })).toEqual({
+      addGroupIds: [2],
+      removeGroupIds: [],
+      orphanWatchIds: [],
+      affectedWatchCount: 1,
+      hasChanges: true,
+    });
   });
 });

@@ -151,6 +151,30 @@ export const useWatchlistStore = defineStore('watchlist', () => {
     );
   }
 
+  /**
+   * 批量增量编辑多只自选的分组归属（多选「编辑分组」对话框提交）。
+   * 失败时数据库整批回滚，把错误抛给对话框展示，不用全局 error 替换整张表。
+   */
+  async function updateWatchesGroupsBulk(
+    ids: number[],
+    addGroupIds: number[],
+    removeGroupIds: number[],
+  ) {
+    if (ids.length === 0 || (addGroupIds.length === 0 && removeGroupIds.length === 0)) return;
+    error.value = null;
+    try {
+      await invoke('update_watches_groups_bulk', {
+        ids,
+        addGroupIds,
+        removeGroupIds,
+      });
+      await fetchWatchlist();
+    } catch (e) {
+      console.error('[watchlist] updateWatchesGroupsBulk failed:', e);
+      throw e;
+    }
+  }
+
   function moveTop(watchId: number) {
     return mutate(
       () => invoke('move_group_member_top', { groupId: activeGroupId.value, watchId }),
@@ -269,6 +293,7 @@ export const useWatchlistStore = defineStore('watchlist', () => {
     groupsOf, groupName,
     fetchWatchlist,
     addStock, removeStock, removeManyStocks, removeFromActiveGroup, setWatchGroups,
+    updateWatchesGroupsBulk,
     moveTop, moveUp, moveDown, reorderGroupMembers,
     addGroup, renameGroup, deleteGroup, reorderGroups,
     setTickerEnabled, setTickerEnabledBulk, reorderTicker,

@@ -748,6 +748,137 @@ impl Database {
         Ok(())
     }
 
+    /// 批量增量编辑多只自选的分组归属（单事务原子提交）。
+    ///
+    /// 相比逐只覆盖写，增量语义（`add_group_ids` / `remove_group_ids`）在多选股票
+    /// 各自归属不同分组时不会误抹未动过的分组：
+    /// - 仅对 `add_group_ids` 中的分组补加关联（已在组内则保留原 `sort_order`）；
+    /// - 仅对 `remove_group_ids` 中的分组解除关联；
+    /// - 若同一分组同时出现在增删集合中，以 `add` 为准且不删不插（保留原位次）；
+    /// - 若任意一只受影响的自选在提交后将不属于任何现存分组，整笔事务回滚并返回错误，
+    ///   防止静默制造不可见的孤儿股票。
+    pub fn update_watches_groups_bulk(
+        &self,
+        ids: &[i64],
+        add_group_ids: &[i64],
+        remove_group_ids: &[i64],
+    ) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let alive = Self::all_group_ids(&conn)?;
+
+        let mut add_ids: Vec<i64> = Vec::new();
+        let mut add_set: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for &gid in add_group_ids {
+            if alive.contains(&gid) && add_set.insert(gid) {
+                add_ids.push(gid);
+            }
+        }
+
+        let mut remove_ids: Vec<i64> = Vec::new();
+        let mut remove_set: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for &gid in remove_group_ids {
+            if alive.contains(&gid) && !add_set.contains(&gid) && remove_set.insert(gid) {
+                remove_ids.push(gid);
+            }
+        }
+
+        let mut watch_ids: Vec<i64> = Vec::new();
+        let mut seen_watch_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for &wid in ids {
+            if seen_watch_ids.insert(wid) {
+                watch_ids.push(wid);
+            }
+        }
+
+        if watch_ids.is_empty() || (add_ids.is_empty() && remove_ids.is_empty()) {
+            return Ok(());
+        }
+
+        let tx = conn.unchecked_transaction()?;
+
+        // 跳过已不存在的 watch_id（并发删除场景），其余按输入顺序保留
+        let mut target_watches: Vec<(i64, String)> = Vec::with_capacity(watch_ids.len());
+        for &wid in &watch_ids {
+            let found: SqliteResult<String> = tx.query_row(
+                "SELECT name FROM watchlist WHERE id = ?1",
+                params![wid],
+                |row| row.get(0),
+            );
+            match found {
+                Ok(name) => target_watches.push((wid, name)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if target_watches.is_empty() {
+            return Ok(());
+        }
+
+        // 先全量校验：只要有一只股票变更后归属清空，直接返回 Err 让事务整体回滚。
+        if !remove_set.is_empty() && add_set.is_empty() {
+            for (wid, name) in &target_watches {
+                let mut stmt = tx.prepare(
+                    "SELECT group_id FROM watch_group_members WHERE watch_id = ?1",
+                )?;
+                let current_gids: Vec<i64> = stmt
+                    .query_map(params![wid], |row| row.get(0))?
+                    .collect::<SqliteResult<_>>()?;
+                let remaining = current_gids
+                    .into_iter()
+                    .filter(|gid| alive.contains(gid) && !remove_set.contains(gid))
+                    .count();
+                if remaining == 0 {
+                    return Err(rusqlite::Error::InvalidParameterName(format!(
+                        "「{}」至少要属于一个分组，如需删除请用「删除自选」",
+                        name
+                    )));
+                }
+            }
+        }
+
+        if !remove_ids.is_empty() {
+            let placeholders = remove_ids
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "DELETE FROM watch_group_members WHERE watch_id = ? AND group_id IN ({})",
+                placeholders
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            for (wid, _) in &target_watches {
+                let mut args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + remove_ids.len());
+                args.push(wid);
+                for gid in &remove_ids {
+                    args.push(gid);
+                }
+                stmt.execute(args.as_slice())?;
+            }
+        }
+
+        for gid in &add_ids {
+            let mut next_sort: i32 = tx.query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM watch_group_members WHERE group_id = ?1",
+                params![gid],
+                |row| row.get(0),
+            )?;
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO watch_group_members (group_id, watch_id, sort_order)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (wid, _) in &target_watches {
+                let inserted = stmt.execute(params![gid, wid, next_sort])?;
+                if inserted > 0 {
+                    next_sort += 1;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
     // ── Ticker (行情条播报范围) ──
     //
     // 播报范围是**扁平列表**，与分组正交:一只股票在几个分组里都只占一个播报位。
@@ -3075,6 +3206,108 @@ mod tests {
         assert!(db.get_cached_quotes().unwrap().is_empty(), "重建后应丢弃旧 quote_cache");
         assert!(!db.db_path.with_extension("db.rebuild").exists());
         assert!(!db.db_path.with_extension("db.corrupt").exists());
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn update_watches_groups_bulk_merges_and_preserves_order() {
+        let dir = temp_app_dir("bulk-groups-merge");
+        let db = Database::open(dir.clone()).unwrap();
+        let g1 = db.get_watchlist_snapshot().unwrap().default_group_id;
+        let g2 = db.add_watch_group("科技").unwrap().id;
+        let g3 = db.add_watch_group("银行").unwrap().id;
+        let g4 = db.add_watch_group("新能源").unwrap().id;
+
+        db.add_watch("sh600519", "CN", "茅台", &[g1, g2]).unwrap();
+        db.add_watch("sz000001", "CN", "平安", &[g1, g3]).unwrap();
+        db.add_watch("sz300750", "CN", "宁德", &[g4]).unwrap();
+
+        let snap = db.get_watchlist_snapshot().unwrap();
+        let id_a = snap.items.iter().find(|i| i.code == "sh600519").unwrap().id;
+        let id_b = snap.items.iter().find(|i| i.code == "sz000001").unwrap().id;
+        let id_c = snap.items.iter().find(|i| i.code == "sz300750").unwrap().id;
+
+        // 先让宁德也在 g4 第一位，茅台在 g4 第二位
+        db.set_watch_groups(id_a, &[g1, g2, g4]).unwrap();
+
+        // 批量把 [id_a, id_b] 加入 g4 并移出 g1：
+        // - id_a 原有 g2 保留，在 g4 仍在 id_c 之后（原顺序不被打乱）
+        // - id_b 原有 g3 保留，追加到 g4 末尾
+        // - 同时包含不存在的 watch_id 和 group_id 不报错
+        db.update_watches_groups_bulk(&[id_a, id_b, id_a, 9999], &[g4, 8888], &[g1, 7777])
+            .unwrap();
+
+        let after = db.get_watchlist_snapshot().unwrap();
+        let group_members = |gid: i64| {
+            after
+                .groups
+                .iter()
+                .find(|g| g.id == gid)
+                .unwrap()
+                .watch_ids
+                .clone()
+        };
+        assert_eq!(group_members(g1), Vec::<i64>::new());
+        assert_eq!(group_members(g2), vec![id_a], "未涉及的 g2 应保留");
+        assert_eq!(group_members(g3), vec![id_b], "未涉及的 g3 应保留");
+        assert_eq!(group_members(g4), vec![id_c, id_a, id_b], "已在组内保原位，新加入按输入顺序追加");
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn update_watches_groups_bulk_rolls_back_when_any_watch_becomes_orphan() {
+        let dir = temp_app_dir("bulk-groups-orphan");
+        let db = Database::open(dir.clone()).unwrap();
+        let g1 = db.get_watchlist_snapshot().unwrap().default_group_id;
+        let g2 = db.add_watch_group("科技").unwrap().id;
+
+        db.add_watch("sh600519", "CN", "茅台", &[g1, g2]).unwrap();
+        db.add_watch("sz000001", "CN", "平安", &[g1]).unwrap();
+
+        let snap = db.get_watchlist_snapshot().unwrap();
+        let id_a = snap.items.iter().find(|i| i.code == "sh600519").unwrap().id;
+        let id_b = snap.items.iter().find(|i| i.code == "sz000001").unwrap().id;
+
+        // 仅移出 g1 会让「平安」变为 0 分组 -> 整批拒绝且「茅台」也不能被移出 g1
+        let err = db
+            .update_watches_groups_bulk(&[id_a, id_b], &[], &[g1])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("平安"),
+            "错误信息应指出会被清空分组的标的: {err}"
+        );
+
+        let after = db.get_watchlist_snapshot().unwrap();
+        let g1_members = after.groups.iter().find(|g| g.id == g1).unwrap().watch_ids.clone();
+        assert_eq!(g1_members, vec![id_a, id_b], "校验失败后应整笔回滚");
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn update_watches_groups_bulk_add_wins_on_overlap_and_preserves_sort_order() {
+        let dir = temp_app_dir("bulk-groups-overlap");
+        let db = Database::open(dir.clone()).unwrap();
+        let g1 = db.get_watchlist_snapshot().unwrap().default_group_id;
+
+        db.add_watch("sh600519", "CN", "茅台", &[g1]).unwrap();
+        db.add_watch("sz000001", "CN", "平安", &[g1]).unwrap();
+
+        let snap = db.get_watchlist_snapshot().unwrap();
+        let id_a = snap.items.iter().find(|i| i.code == "sh600519").unwrap().id;
+        let id_b = snap.items.iter().find(|i| i.code == "sz000001").unwrap().id;
+
+        // g1 同时在 add 与 remove 中 -> add 优先且不删不插，保留 [id_a, id_b] 顺序
+        db.update_watches_groups_bulk(&[id_a], &[g1], &[g1]).unwrap();
+
+        let after = db.get_watchlist_snapshot().unwrap();
+        let g1_members = after.groups.iter().find(|g| g.id == g1).unwrap().watch_ids.clone();
+        assert_eq!(g1_members, vec![id_a, id_b]);
 
         drop(db);
         std::fs::remove_dir_all(&dir).ok();
