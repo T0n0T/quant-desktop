@@ -32,7 +32,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-opener = "2"
+# 与下方 global-shortcut / dialog 同理钉在 ~2.5：2.7+ 起要求 tauri ^2.12，
+# npm 侧 @tauri-apps/plugin-opener 同步钉在 ~2.5.4，避免 tauri build 报 major/minor 不匹配。
+tauri-plugin-opener = "~2.5"
 tauri-plugin-autostart = "2"
 # 全局快捷键(设置页 → 通用 → 老板键)。注册放在 Rust 侧而不是用配套的 JS
 # 插件：老板键要在主窗口隐藏、整个应用失去焦点时仍然响应，而这正是 JS 侧
@@ -66,6 +68,9 @@ raw-window-handle = "0.6"
 # @tauri-apps/plugin-dialog 必须跟着钉在 ~2.7 —— tauri build 启动时会核对
 # 两侧的 major/minor（v1.6.3 tag 第一次 release 就是这样挂的）。
 tauri-plugin-dialog = "~2.7"
+# 单实例锁：杜绝双开进程同时打开同一个 quant-desktop.db 触发 SQLite 损坏。
+# 与上面 global-shortcut / dialog 同理钉在 ~2.4（2.5+ 起要求 tauri ^2.12）。
+tauri-plugin-single-instance = "~2.4"
 rust_xlsxwriter = "0.102"
 calamine = "0.38"
 

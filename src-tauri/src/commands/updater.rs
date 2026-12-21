@@ -2,7 +2,7 @@ use crate::datasource::market_clock::MarketSession;
 use crate::domain::UpdateInfo;
 use crate::PortableMode;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
 /// Core update-check logic (no State dependency). Callable from the tray menu
@@ -164,6 +164,7 @@ pub async fn install_update(
     let last_logged_pct = std::sync::Arc::new(AtomicU64::new(0));
     let llp = last_logged_pct.clone();
 
+    let app_for_finish = app.clone();
     let result = update
         .download_and_install(
             move |chunk_size, total| {
@@ -238,10 +239,18 @@ pub async fn install_update(
                         (final_bytes as f64 / total as f64) * 100.0
                     );
                 }
+                // 更新插件即将拉起安装程序并调用 std::process::exit(0)，
+                // 提前把待落盘行情刷入 SQLite 并截断 WAL。
+                if let Some(cache) = app_for_finish.try_state::<std::sync::Arc<crate::cache::QuoteCache>>() {
+                    cache.flush_on_shutdown();
+                }
             },
         )
         .await
         .map_err(|e| {
+            if let Some(cache) = app.try_state::<std::sync::Arc<crate::cache::QuoteCache>>() {
+                cache.cancel_shutdown();
+            }
             log::error!("[updater] Download/install failed: {}", e);
             format!("Download/install failed: {}", e)
         });

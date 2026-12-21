@@ -1,6 +1,6 @@
 use rusqlite::{Connection, Result as SqliteResult, params};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// 首个分组的名称。老用户升级后其全部自选落进这个分组。
@@ -86,7 +86,15 @@ const DEFAULT_INDEX_CODES_JSON: &str =
 const DEFAULT_WATCHLIST_COLUMNS_JSON: &str =
     r#"["code","name","price","change_pct","change","volume","turnover","turnover_rate"]"#;
 
+/// 正常使用下（含数千只自选与多年每日广度快照）库文件远小于 32 MiB；
+/// 超过该阈值通常意味着 `quote_cache` 发生 B-tree 异常膨胀，触发启动自愈。
+const MAX_HEALTHY_DB_BYTES: u64 = 32 * 1024 * 1024;
+
+/// `quote_cache` 启动表扫描上限下界：防止损坏表堆出数百万行把启动卡死。
+const MIN_QUOTE_CACHE_ROW_CAP: usize = 2000;
+
 pub struct Database {
+    db_path: PathBuf,
     conn: Mutex<Connection>,
 }
 
@@ -97,14 +105,35 @@ impl Database {
             log::warn!("Failed to create app data dir {:?}: {}", app_dir, e);
         }
         let db_path = app_dir.join("quant-desktop.db");
-        let conn = Connection::open(db_path)?;
-        let db = Self { conn: Mutex::new(conn) };
+        let conn = Connection::open(&db_path)?;
+        Self::configure_connection(&conn)?;
+        let db = Self {
+            db_path,
+            conn: Mutex::new(conn),
+        };
         db.migrate()?;
         db.migrate_watchlist_codes()?;
         db.migrate_ticker_enabled()?;
         db.migrate_watch_groups()?;
         db.init_defaults()?;
+        db.ensure_quote_cache_healthy()?;
         Ok(db)
+    }
+
+    fn configure_connection(conn: &Connection) -> SqliteResult<()> {
+        // WAL + NORMAL 对进程崩溃/杀软扫描更稳健，配合 5s busy_timeout 避免偶发锁冲突直接报错。
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;",
+        )?;
+        Ok(())
+    }
+
+    /// 将 WAL 日志刷回主库并截断，供优雅退出或更新重启前调用。
+    pub fn checkpoint_wal(&self) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
     }
 
     // ── Lock-free helpers ──
@@ -142,8 +171,7 @@ impl Database {
         Ok(found)
     }
 
-    fn migrate(&self) -> SqliteResult<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    fn create_schema(conn: &Connection) -> SqliteResult<()> {
         conn.execute_batch(
             // watchlist 是**全局股票池**:一只股票只入池一次(UNIQUE(code, market)),
             // 分组归属走 watch_group_members 多对多表，因此池表本身不再带分组信息。
@@ -198,9 +226,13 @@ impl Database {
                 env_score        REAL,
                 sentiment_phase  TEXT,
                 updated_at       TEXT NOT NULL
-            );"
-        )?;
-        Ok(())
+            );",
+        )
+    }
+
+    fn migrate(&self) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::create_schema(&conn)
     }
 
     /// 幂等迁移:给 watchlist 补 `ticker_order` 列，保证「至少有一个分组」，
@@ -581,13 +613,17 @@ impl Database {
         Ok(())
     }
 
-    /// 彻底删除自选:解除全部分组关联并从池中移除。
+    /// 彻底删除自选:解除全部分组关联、清理对应行情缓存并从池中移除。
     pub fn remove_watch(&self, code: &str, market: &str) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.unchecked_transaction()?;
         tx.execute(
             "DELETE FROM watch_group_members WHERE watch_id IN
                 (SELECT id FROM watchlist WHERE code = ?1 AND market = ?2)",
+            params![code, market],
+        )?;
+        tx.execute(
+            "DELETE FROM quote_cache WHERE code = ?1 AND market = ?2",
             params![code, market],
         )?;
         tx.execute(
@@ -603,6 +639,14 @@ impl Database {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.unchecked_transaction()?;
         for id in ids {
+            tx.execute(
+                "DELETE FROM quote_cache
+                 WHERE EXISTS (
+                     SELECT 1 FROM watchlist w
+                     WHERE w.id = ?1 AND w.code = quote_cache.code AND w.market = quote_cache.market
+                 )",
+                params![id],
+            )?;
             tx.execute(
                 "DELETE FROM watch_group_members WHERE watch_id = ?1",
                 params![id],
@@ -632,6 +676,14 @@ impl Database {
             |row| row.get(0),
         )?;
         if remaining == 0 {
+            tx.execute(
+                "DELETE FROM quote_cache
+                 WHERE EXISTS (
+                     SELECT 1 FROM watchlist w
+                     WHERE w.id = ?1 AND w.code = quote_cache.code AND w.market = quote_cache.market
+                 )",
+                params![watch_id],
+            )?;
             tx.execute("DELETE FROM watchlist WHERE id = ?1", params![watch_id])?;
         }
         tx.commit()?;
@@ -1018,18 +1070,449 @@ impl Database {
         rows.collect()
     }
 
-    // ── Quote Cache ──
+    // ── Quote Cache & Self-Healing ──
 
-    pub fn cache_quotes(&self, quotes: &[crate::domain::Quote]) -> SqliteResult<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    fn is_sqlite_corruption(err: &rusqlite::Error) -> bool {
+        if let rusqlite::Error::SqliteFailure(ffi_err, _) = err {
+            if matches!(
+                ffi_err.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ) {
+                return true;
+            }
+        }
+        let msg = err.to_string().to_ascii_lowercase();
+        msg.contains("malformed") || msg.contains("corrupt")
+    }
+
+    fn quick_check_table(conn: &Connection, table: &str) -> SqliteResult<bool> {
+        let mut stmt = conn.prepare(&format!("PRAGMA quick_check({})", table))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok"))
+    }
+
+    fn quick_check_db_first_error(conn: &Connection) -> SqliteResult<bool> {
+        let mut stmt = conn.prepare("PRAGMA quick_check(1)")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok"))
+    }
+
+    fn db_size_bytes(conn: &Connection) -> u64 {
+        let page_count: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap_or(4096);
+        (page_count.max(0) as u64).saturating_mul(page_size.max(0) as u64)
+    }
+
+    fn quote_cache_health_issue(conn: &Connection) -> Option<String> {
+        let db_bytes = Self::db_size_bytes(conn);
+        if db_bytes > MAX_HEALTHY_DB_BYTES {
+            return Some(format!(
+                "database size {:.1} MiB exceeds healthy limit",
+                db_bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+
+        let watchlist_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM watchlist", [], |r| r.get(0))
+            .unwrap_or(0);
+        let row_cap = (watchlist_count.max(0) as usize)
+            .saturating_mul(4)
+            .max(MIN_QUOTE_CACHE_ROW_CAP);
+
+        // 强制走表 B-tree 扫描（NOT INDEXED）并加 LIMIT 截断：
+        // 若主键索引与底层表页不一致（索引行数正常但表页堆了数百万行），
+        // 只扫前 row_cap + 1 行（毫秒级）即可立刻发现异常，不会卡死启动。
+        let scan_count: SqliteResult<i64> = conn.query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM quote_cache NOT INDEXED LIMIT ?1)",
+            params![(row_cap + 1) as i64],
+            |r| r.get(0),
+        );
+        match scan_count {
+            Ok(n) if (n as usize) > row_cap => {
+                return Some(format!(
+                    "quote_cache table scan exceeded cap ({} > {}, watchlist={})",
+                    n, row_cap, watchlist_count
+                ));
+            }
+            Err(e) if Self::is_sqlite_corruption(&e) => {
+                return Some(format!("quote_cache table scan failed: {}", e));
+            }
+            _ => {}
+        }
+
+        match Self::quick_check_table(conn, "quote_cache") {
+            Ok(true) => None,
+            Ok(false) => Some("PRAGMA quick_check(quote_cache) reported corruption".to_string()),
+            Err(e) => Some(format!("PRAGMA quick_check(quote_cache) failed: {}", e)),
+        }
+    }
+
+    fn ensure_quote_cache_healthy(&self) -> SqliteResult<()> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = Self::quote_cache_health_issue(&conn) {
+            if let Err(e) = Self::repair_quote_cache_locked(&mut conn, &self.db_path, &reason) {
+                log::warn!("[db] Failed to auto-repair quote_cache: {}", e);
+            }
+        }
+        Ok(())
+    }
+
+    fn repair_quote_cache_locked(
+        conn: &mut Connection,
+        db_path: &Path,
+        reason: &str,
+    ) -> SqliteResult<()> {
+        log::warn!(
+            "[db] quote_cache abnormal ({}); attempting automatic repair",
+            reason
+        );
+
+        let db_bytes = Self::db_size_bytes(conn);
+        if db_bytes <= MAX_HEALTHY_DB_BYTES {
+            let fast_ok = conn
+                .execute_batch(
+                    "DROP TABLE IF EXISTS quote_cache;
+                     CREATE TABLE quote_cache (
+                         code        TEXT NOT NULL,
+                         market      TEXT NOT NULL DEFAULT 'CN',
+                         data        TEXT NOT NULL,
+                         cached_at   TEXT NOT NULL,
+                         PRIMARY KEY (code, market)
+                     );",
+                )
+                .and_then(|_| Self::quick_check_db_first_error(conn))
+                .unwrap_or(false);
+            if fast_ok {
+                log::info!("[db] Rebuilt quote_cache table in place");
+                return Ok(());
+            }
+        }
+
+        Self::rebuild_clean_database_locked(conn, db_path)
+    }
+
+    fn remove_sqlite_sidecars(db_path: &Path) {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(sidecar));
+        }
+    }
+
+    fn rebuild_clean_database_locked(conn: &mut Connection, db_path: &Path) -> SqliteResult<()> {
+        let rebuild_path = db_path.with_extension("db.rebuild");
+        let backup_path = db_path.with_extension("db.corrupt");
+        let _ = std::fs::remove_file(&rebuild_path);
+        Self::remove_sqlite_sidecars(&rebuild_path);
+
+        let new_conn = Connection::open(&rebuild_path)?;
+        Self::configure_connection(&new_conn)?;
+        Self::create_schema(&new_conn)?;
+
+        let mut all_clean = true;
+        let mut wl_cnt = 0usize;
+        let mut grp_cnt = 0usize;
+        let mut mem_cnt = 0usize;
+        let mut set_cnt = 0usize;
+        let mut snap_cnt = 0usize;
+
+        {
+            let tx = new_conn.unchecked_transaction()?;
+
+            match conn.prepare(
+                "SELECT id, code, market, name, added_at, ticker_enabled, ticker_order FROM watchlist",
+            ) {
+                Ok(mut stmt) => {
+                    let rows = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(6)?,
+                        ))
+                    });
+                    if let Ok(rows) = rows {
+                        for row in rows {
+                            match row {
+                                Ok((id, code, market, name, added_at, ticker_enabled, ticker_order)) => {
+                                    tx.execute(
+                                        "INSERT OR IGNORE INTO watchlist
+                                         (id, code, market, name, added_at, ticker_enabled, ticker_order)
+                                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                        params![id, code, market, name, added_at, ticker_enabled, ticker_order],
+                                    )?;
+                                    wl_cnt += 1;
+                                }
+                                Err(e) => {
+                                    all_clean = false;
+                                    log::warn!("[db] Rebuild skipped corrupt watchlist row: {}", e);
+                                }
+                            }
+                        }
+                    } else {
+                        all_clean = false;
+                    }
+                }
+                Err(e) => {
+                    all_clean = false;
+                    log::warn!("[db] Rebuild failed to read watchlist: {}", e);
+                }
+            }
+
+            match conn.prepare("SELECT id, name, sort_order, created_at FROM watch_groups") {
+                Ok(mut stmt) => {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i32>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    }) {
+                        for row in rows {
+                            match row {
+                                Ok((id, name, sort_order, created_at)) => {
+                                    tx.execute(
+                                        "INSERT OR IGNORE INTO watch_groups (id, name, sort_order, created_at)
+                                         VALUES (?1, ?2, ?3, ?4)",
+                                        params![id, name, sort_order, created_at],
+                                    )?;
+                                    grp_cnt += 1;
+                                }
+                                Err(e) => {
+                                    all_clean = false;
+                                    log::warn!("[db] Rebuild skipped corrupt watch_groups row: {}", e);
+                                }
+                            }
+                        }
+                    } else {
+                        all_clean = false;
+                    }
+                }
+                Err(e) => {
+                    all_clean = false;
+                    log::warn!("[db] Rebuild failed to read watch_groups: {}", e);
+                }
+            }
+
+            match conn.prepare("SELECT group_id, watch_id, sort_order FROM watch_group_members") {
+                Ok(mut stmt) => {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i32>(2)?))
+                    }) {
+                        for row in rows {
+                            match row {
+                                Ok((group_id, watch_id, sort_order)) => {
+                                    tx.execute(
+                                        "INSERT OR IGNORE INTO watch_group_members (group_id, watch_id, sort_order)
+                                         VALUES (?1, ?2, ?3)",
+                                        params![group_id, watch_id, sort_order],
+                                    )?;
+                                    mem_cnt += 1;
+                                }
+                                Err(e) => {
+                                    all_clean = false;
+                                    log::warn!(
+                                        "[db] Rebuild skipped corrupt watch_group_members row: {}",
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        all_clean = false;
+                    }
+                }
+                Err(e) => {
+                    all_clean = false;
+                    log::warn!("[db] Rebuild failed to read watch_group_members: {}", e);
+                }
+            }
+
+            match conn.prepare("SELECT key, value FROM settings") {
+                Ok(mut stmt) => {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        for row in rows {
+                            match row {
+                                Ok((k, v)) => {
+                                    tx.execute(
+                                        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                                        params![k, v],
+                                    )?;
+                                    set_cnt += 1;
+                                }
+                                Err(e) => {
+                                    all_clean = false;
+                                    log::warn!("[db] Rebuild skipped corrupt settings row: {}", e);
+                                }
+                            }
+                        }
+                    } else {
+                        all_clean = false;
+                    }
+                }
+                Err(e) => {
+                    all_clean = false;
+                    log::warn!("[db] Rebuild failed to read settings: {}", e);
+                }
+            }
+
+            match conn.prepare(
+                "SELECT trade_date, total_count, up_count, down_count, up_ratio,
+                        limit_up_count, limit_down_count, max_board,
+                        median_pct_chg, env_score, sentiment_phase, updated_at
+                 FROM market_snapshots",
+            ) {
+                Ok(mut stmt) => {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, f64>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(6)?,
+                            r.get::<_, i64>(7)?,
+                            r.get::<_, Option<f64>>(8)?,
+                            r.get::<_, Option<f64>>(9)?,
+                            r.get::<_, Option<String>>(10)?,
+                            r.get::<_, String>(11)?,
+                        ))
+                    }) {
+                        for row in rows {
+                            match row {
+                                Ok((
+                                    trade_date,
+                                    total_count,
+                                    up_count,
+                                    down_count,
+                                    up_ratio,
+                                    limit_up_count,
+                                    limit_down_count,
+                                    max_board,
+                                    median_pct_chg,
+                                    env_score,
+                                    sentiment_phase,
+                                    updated_at,
+                                )) => {
+                                    tx.execute(
+                                        "INSERT OR REPLACE INTO market_snapshots (
+                                            trade_date, total_count, up_count, down_count, up_ratio,
+                                            limit_up_count, limit_down_count, max_board,
+                                            median_pct_chg, env_score, sentiment_phase, updated_at
+                                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                        params![
+                                            trade_date,
+                                            total_count,
+                                            up_count,
+                                            down_count,
+                                            up_ratio,
+                                            limit_up_count,
+                                            limit_down_count,
+                                            max_board,
+                                            median_pct_chg,
+                                            env_score,
+                                            sentiment_phase,
+                                            updated_at,
+                                        ],
+                                    )?;
+                                    snap_cnt += 1;
+                                }
+                                Err(e) => {
+                                    all_clean = false;
+                                    log::warn!(
+                                        "[db] Rebuild skipped corrupt market_snapshots row: {}",
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        all_clean = false;
+                    }
+                }
+                Err(e) => {
+                    all_clean = false;
+                    log::warn!("[db] Rebuild failed to read market_snapshots: {}", e);
+                }
+            }
+
+            tx.commit()?;
+        }
+
+        if !Self::quick_check_db_first_error(&new_conn)? {
+            drop(new_conn);
+            let _ = std::fs::remove_file(&rebuild_path);
+            Self::remove_sqlite_sidecars(&rebuild_path);
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let _ = new_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        drop(new_conn);
+        Self::remove_sqlite_sidecars(&rebuild_path);
+
+        // Windows 下重命名/替换前必须先关闭旧文件句柄。
+        *conn = Connection::open_in_memory()?;
+        Self::remove_sqlite_sidecars(db_path);
+        let _ = std::fs::remove_file(&backup_path);
+
+        if let Err(e) = std::fs::rename(db_path, &backup_path) {
+            log::warn!("[db] Failed to move corrupt db aside: {}", e);
+            let _ = std::fs::remove_file(&rebuild_path);
+            *conn = Connection::open(db_path)?;
+            Self::configure_connection(conn)?;
+            return Err(rusqlite::Error::InvalidParameterName(e.to_string()));
+        }
+
+        if let Err(e) = std::fs::rename(&rebuild_path, db_path) {
+            log::warn!("[db] Failed to swap rebuilt db in place: {}", e);
+            let _ = std::fs::rename(&backup_path, db_path);
+            *conn = Connection::open(db_path)?;
+            Self::configure_connection(conn)?;
+            return Err(rusqlite::Error::InvalidParameterName(e.to_string()));
+        }
+
+        *conn = Connection::open(db_path)?;
+        Self::configure_connection(conn)?;
+
+        if all_clean {
+            let _ = std::fs::remove_file(&backup_path);
+        } else {
+            log::warn!(
+                "[db] Partial salvage during rebuild — preserved original file at {:?}",
+                backup_path
+            );
+        }
+
+        log::warn!(
+            "[db] Rebuilt clean database (watchlist={}, groups={}, members={}, settings={}, snapshots={})",
+            wl_cnt,
+            grp_cnt,
+            mem_cnt,
+            set_cnt,
+            snap_cnt
+        );
+        Ok(())
+    }
+
+    fn cache_quotes_conn(conn: &Connection, quotes: &[crate::domain::Quote]) -> SqliteResult<()> {
         let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-        // Wrap all INSERTs in a single transaction for better performance.
-        // SAFETY: `unchecked_transaction` is safe here because:
-        // - The connection is protected by a Mutex (no concurrent access).
-        // - The loop below only executes INSERT/REPLACE (no reads that depend
-        //   on uncommitted state within this transaction).
-        // - If this function is refactored to remove the Mutex, replace with
-        //   a regular `transaction()` to avoid data races.
+        // Wrap all UPSERTs in a single transaction for better performance.
+        // SAFETY: `unchecked_transaction` is safe here because the connection is
+        // protected by `self.conn` Mutex (no concurrent access).
         let tx = conn.unchecked_transaction()?;
         for q in quotes {
             let data = serde_json::to_string(q).unwrap_or_else(|e| {
@@ -1042,9 +1525,13 @@ impl Database {
             if data.is_empty() {
                 continue;
             }
+            // 使用 ON CONFLICT DO UPDATE 原地更新，避免 INSERT OR REPLACE 反复删插换新 rowid。
             tx.execute(
-                "INSERT OR REPLACE INTO quote_cache (code, market, data, cached_at)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO quote_cache (code, market, data, cached_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(code, market) DO UPDATE SET
+                     data = excluded.data,
+                     cached_at = excluded.cached_at",
                 params![q.code, q.market, data, now],
             )?;
         }
@@ -1052,13 +1539,42 @@ impl Database {
         Ok(())
     }
 
+    pub fn cache_quotes(&self, quotes: &[crate::domain::Quote]) -> SqliteResult<()> {
+        if quotes.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        match Self::cache_quotes_conn(&conn, quotes) {
+            Ok(()) => Ok(()),
+            Err(e) if Self::is_sqlite_corruption(&e) => {
+                crate::logging::warn_throttled("db.quote_cache.corrupt_write", || {
+                    format!("[db] quote_cache write hit corruption ({}); repairing", e)
+                });
+                Self::repair_quote_cache_locked(
+                    &mut conn,
+                    &self.db_path,
+                    &format!("write error: {}", e),
+                )?;
+                Self::cache_quotes_conn(&conn, quotes)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn get_cached_quotes(&self) -> SqliteResult<Vec<crate::domain::Quote>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare("SELECT data FROM quote_cache")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut quotes = Vec::new();
-        for row in rows {
-            if let Ok(data) = row {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // 仅按当前自选池主键查缓存，不扫历史残留行，避免单表异常膨胀拖慢启动。
+        let read_result = (|| -> SqliteResult<Vec<crate::domain::Quote>> {
+            let mut stmt = conn.prepare(
+                "SELECT q.data
+                 FROM watchlist w
+                 INNER JOIN quote_cache q
+                     ON q.code = w.code AND q.market = w.market",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut quotes = Vec::new();
+            for row in rows {
+                let data = row?;
                 match serde_json::from_str::<crate::domain::Quote>(&data) {
                     Ok(quote) => quotes.push(quote),
                     Err(e) => log::warn!(
@@ -1067,8 +1583,24 @@ impl Database {
                     ),
                 }
             }
+            Ok(quotes)
+        })();
+
+        match read_result {
+            Ok(quotes) => Ok(quotes),
+            Err(e) if Self::is_sqlite_corruption(&e) => {
+                log::warn!("[db] quote_cache read hit corruption ({}); repairing", e);
+                if let Err(repair_err) = Self::repair_quote_cache_locked(
+                    &mut conn,
+                    &self.db_path,
+                    &format!("read error: {}", e),
+                ) {
+                    log::warn!("[db] Failed to repair quote_cache on read: {}", repair_err);
+                }
+                Ok(Vec::new())
+            }
+            Err(e) => Err(e),
         }
-        Ok(quotes)
     }
 
     // ── Market Regime Daily Snapshots ──
@@ -2344,6 +2876,205 @@ mod tests {
         let before_d2 = db.get_recent_market_breadths(d2, 5).unwrap();
         assert_eq!(before_d2.len(), 1);
         assert!(before_d2.contains_key(&d1));
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn sample_quote(code: &str, market: &str, price: f64) -> crate::domain::Quote {
+        crate::domain::Quote {
+            code: code.to_string(),
+            market: market.to_string(),
+            name: code.to_string(),
+            price,
+            change: 0.0,
+            change_pct: 0.0,
+            open: price,
+            high: price,
+            low: price,
+            volume: 100,
+            turnover: 1000.0,
+            turnover_rate: None,
+            timestamp: 1700000000,
+            market_phase: "regular".to_string(),
+            regular_change_pct: None,
+            pre_market_change_pct: None,
+            post_market_change_pct: None,
+            overnight_change_pct: None,
+        }
+    }
+
+    #[test]
+    fn quote_cache_upsert_preserves_rowid_and_filters_to_watchlist() {
+        let dir = temp_app_dir("quote-cache-upsert");
+        let db = Database::open(dir.clone()).unwrap();
+        db.add_watch("sh600519", "CN", "贵州茅台", &[]).unwrap();
+
+        db.cache_quotes(&[
+            sample_quote("sh600519", "CN", 1500.0),
+            sample_quote("sz000001", "CN", 12.0), // 不在自选池中
+        ])
+        .unwrap();
+
+        let rowid_before: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT rowid FROM quote_cache WHERE code = 'sh600519' AND market = 'CN'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // 连续多次原地更新后，rowid 应保持不变（不再像 INSERT OR REPLACE 那样换号膨胀）
+        for step in 1..=10 {
+            db.cache_quotes(&[sample_quote("sh600519", "CN", 1500.0 + step as f64)])
+                .unwrap();
+        }
+
+        let rowid_after: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT rowid FROM quote_cache WHERE code = 'sh600519' AND market = 'CN'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(rowid_before, rowid_after, "ON CONFLICT DO UPDATE 应原地更新不换 rowid");
+
+        let cached = db.get_cached_quotes().unwrap();
+        assert_eq!(cached.len(), 1, "启动只恢复当前自选池内的行情缓存");
+        assert_eq!(cached[0].code, "sh600519");
+        assert!((cached[0].price - 1510.0).abs() < 1e-6);
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn removing_watch_cleans_up_quote_cache() {
+        let dir = temp_app_dir("quote-cache-cleanup");
+        let db = Database::open(dir.clone()).unwrap();
+        db.add_watch("sh600519", "CN", "贵州茅台", &[]).unwrap();
+        db.add_watch("sz000001", "CN", "平安银行", &[]).unwrap();
+        db.add_watch("sz300750", "CN", "宁德时代", &[]).unwrap();
+
+        db.cache_quotes(&[
+            sample_quote("sh600519", "CN", 1500.0),
+            sample_quote("sz000001", "CN", 12.0),
+            sample_quote("sz300750", "CN", 250.0),
+        ])
+        .unwrap();
+
+        // 1) remove_watch 顺手清理对应缓存
+        db.remove_watch("sh600519", "CN").unwrap();
+        let snap = db.get_watchlist_snapshot().unwrap();
+        let gid = snap.default_group_id;
+        let id_000001 = snap.items.iter().find(|i| i.code == "sz000001").unwrap().id;
+        let id_300750 = snap.items.iter().find(|i| i.code == "sz300750").unwrap().id;
+
+        // 2) remove_watches 批量删除顺手清理
+        db.remove_watches(&[id_000001]).unwrap();
+        // 3) remove_watch_from_group 移出最后一个分组时顺手清理
+        assert!(db.remove_watch_from_group(gid, id_300750).unwrap());
+
+        let remaining: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM quote_cache", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(remaining, 0, "删除自选后 quote_cache 不应留孤儿行");
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bloated_quote_cache_auto_repairs_on_open_and_preserves_user_data() {
+        let dir = temp_app_dir("quote-cache-bloat");
+        {
+            let db = Database::open(dir.clone()).unwrap();
+            db.add_watch("sh600519", "CN", "贵州茅台", &[]).unwrap();
+            db.set_setting(keys::THEME, "dark").unwrap();
+
+            // 塞入超过 MIN_QUOTE_CACHE_ROW_CAP (2000) 的孤儿缓存行模拟异常膨胀
+            let conn = db.conn.lock().unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..=MIN_QUOTE_CACHE_ROW_CAP {
+                tx.execute(
+                    "INSERT INTO quote_cache (code, market, data, cached_at)
+                     VALUES (?1, 'CN', '{}', '2026-12-21T00:00:00')",
+                    params![format!("sz{:06}", i)],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // 重新打开时应自动检测并重建 quote_cache，同时保留自选与配置
+        let db = Database::open(dir.clone()).unwrap();
+        let cache_rows: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM quote_cache", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(cache_rows, 0, "异常膨胀的 quote_cache 应在启动时自动清空重建");
+        assert_eq!(db.get_watchlist().unwrap().len(), 1);
+        assert_eq!(db.get_setting(keys::THEME).unwrap().as_deref(), Some("dark"));
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clean_database_rebuild_preserves_all_five_business_tables() {
+        let dir = temp_app_dir("clean-rebuild");
+        let db = Database::open(dir.clone()).unwrap();
+        let custom_gid = db.add_watch_group("科技").unwrap().id;
+        db.add_watch("sh600519", "CN", "贵州茅台", &[custom_gid]).unwrap();
+        db.set_setting(keys::ACTIVE_DATASOURCE, "tencent").unwrap();
+        db.upsert_market_snapshot(&MarketSnapshotRecord {
+            trade_date: chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+            total_count: 5200,
+            up_count: 3000,
+            down_count: 2000,
+            up_ratio: 3000.0 / 5200.0,
+            limit_up_count: 65,
+            limit_down_count: 5,
+            max_board: 4,
+            median_pct_chg: Some(0.45),
+            env_score: 64.0,
+            sentiment_phase: Some("diffuse".to_string()),
+        })
+        .unwrap();
+        db.cache_quotes(&[sample_quote("sh600519", "CN", 1500.0)])
+            .unwrap();
+
+        {
+            let mut conn = db.conn.lock().unwrap();
+            Database::rebuild_clean_database_locked(&mut conn, &db.db_path).unwrap();
+            assert!(Database::quick_check_db_first_error(&conn).unwrap());
+        }
+
+        let snap = db.get_watchlist_snapshot().unwrap();
+        assert_eq!(snap.items.len(), 1);
+        assert_eq!(snap.items[0].code, "sh600519");
+        assert_eq!(snap.groups.len(), 2);
+        assert_eq!(
+            db.get_setting(keys::ACTIVE_DATASOURCE).unwrap().as_deref(),
+            Some("tencent")
+        );
+        let breadths = db
+            .get_recent_market_breadths(
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(),
+                5,
+            )
+            .unwrap();
+        assert_eq!(breadths.len(), 1);
+        assert!(db.get_cached_quotes().unwrap().is_empty(), "重建后应丢弃旧 quote_cache");
+        assert!(!db.db_path.with_extension("db.rebuild").exists());
+        assert!(!db.db_path.with_extension("db.corrupt").exists());
 
         drop(db);
         std::fs::remove_dir_all(&dir).ok();

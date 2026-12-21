@@ -1,21 +1,33 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::Emitter;
 use crate::domain::{Quote, IndexQuote};
 use crate::datasource::market_clock::MarketSession;
 
-/// Quote cache (in-memory + SQLite dual-write)
+/// 行情快照落库最小间隔：盘中 2 秒轮询只在内存中更新并推送前端，
+/// 落 SQLite 降频到 45 秒一次（首轮仍立即落盘，退出时强制刷盘），
+/// 相比每 2 秒一次事务可将日写盘频次降低约 20 倍。
+const QUOTE_PERSIST_INTERVAL: Duration = Duration::from_secs(45);
+
+/// Quote cache (in-memory + throttled SQLite write-behind)
 pub struct QuoteCache {
     quotes: Mutex<HashMap<String, CachedQuote>>,
     indices: Mutex<Vec<IndexQuote>>,
+    persist_state: Mutex<PersistBuffer>,
+    shutting_down: AtomicBool,
     db: Arc<crate::db::Database>,
+}
+
+struct PersistBuffer {
+    pending: HashMap<String, Quote>,
+    last_persisted_at: Option<Instant>,
 }
 
 struct CachedQuote {
     data: Quote,
-    _cached_at: std::time::Instant,
+    _cached_at: Instant,
 }
 
 fn quotes_for_watchlist(
@@ -33,6 +45,11 @@ impl QuoteCache {
         Self {
             quotes: Mutex::new(HashMap::new()),
             indices: Mutex::new(Vec::new()),
+            persist_state: Mutex::new(PersistBuffer {
+                pending: HashMap::new(),
+                last_persisted_at: None,
+            }),
+            shutting_down: AtomicBool::new(false),
             db,
         }
     }
@@ -87,9 +104,61 @@ impl QuoteCache {
 
     /// Persist quotes to SQLite (call via spawn_blocking to avoid blocking tokio)
     pub fn persist_quotes(&self, quotes: &[Quote]) {
-        if let Err(e) = self.db.cache_quotes(quotes) {
-            log::warn!("Failed to persist quotes to DB: {}", e);
+        if quotes.is_empty() {
+            return;
         }
+        if let Err(e) = self.db.cache_quotes(quotes) {
+            crate::logging::warn_throttled("cache.persist_quotes", || {
+                format!("Failed to persist quotes to DB: {}", e)
+            });
+        }
+    }
+
+    /// 将最新报价合并进待落盘缓冲区，并在达到节流间隔（或首次落盘）时取出整批。
+    fn queue_and_take_due_persist(&self, quotes: &[Quote], now: Instant) -> Option<Vec<Quote>> {
+        if self.shutting_down.load(Ordering::Acquire) || quotes.is_empty() {
+            return None;
+        }
+        let mut state = self.persist_state.lock().unwrap_or_else(|e| e.into_inner());
+        for q in quotes {
+            let key = format!("{}:{}", q.market, q.code);
+            state.pending.insert(key, q.clone());
+        }
+        let due = match state.last_persisted_at {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= QUOTE_PERSIST_INTERVAL,
+        };
+        if !due || state.pending.is_empty() {
+            return None;
+        }
+        state.last_persisted_at = Some(now);
+        Some(state.pending.drain().map(|(_, q)| q).collect())
+    }
+
+    /// 退出或更新重启前调用：停止后续后台落盘，把缓冲区中尚未写盘的报价刷入 SQLite
+    /// 并执行 WAL checkpoint，避免在途写盘事务被 `exit(0)` 截断。
+    pub fn flush_on_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let batch: Vec<Quote> = {
+            let mut state = self.persist_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.last_persisted_at = Some(Instant::now());
+            state.pending.drain().map(|(_, q)| q).collect()
+        };
+        if !batch.is_empty() {
+            if let Err(e) = self.db.cache_quotes(&batch) {
+                log::warn!("Failed to flush {} pending quotes on shutdown: {}", batch.len(), e);
+            } else {
+                log::info!("Flushed {} pending cached quotes on shutdown", batch.len());
+            }
+        }
+        if let Err(e) = self.db.checkpoint_wal() {
+            log::warn!("Failed to checkpoint WAL on shutdown: {}", e);
+        }
+    }
+
+    /// 若更新安装失败且进程未退出，恢复后续后台节流落盘。
+    pub fn cancel_shutdown(&self) {
+        self.shutting_down.store(false, Ordering::Release);
     }
 
     /// Update cache with fresh quotes (combines memory update + best-effort DB write)
@@ -446,11 +515,14 @@ impl Scheduler {
                             if let Err(e) = app_handle.emit("quotes-updated", &snapshot) {
                                 log::warn!("Failed to emit quotes-updated: {}", e);
                             }
-                            let cache_for_persist = cache.clone();
-                            let quotes_for_db = quotes.clone();
-                            tokio::task::spawn_blocking(move || {
-                                cache_for_persist.persist_quotes(&quotes_for_db);
-                            });
+                            if let Some(batch) =
+                                cache.queue_and_take_due_persist(&quotes, Instant::now())
+                            {
+                                let cache_for_persist = cache.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    cache_for_persist.persist_quotes(&batch);
+                                });
+                            }
                         }
                         if market == "CN" {
                             cn_changed = Some(Self::any_price_changed(&prices_before, &quotes));
@@ -547,8 +619,7 @@ impl<'a> Drop for FetchGuard<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::quotes_for_watchlist;
-    use crate::domain::Quote;
+    use super::*;
     use std::collections::HashSet;
 
     fn quote(market: &str, code: &str) -> Quote {
@@ -593,5 +664,65 @@ mod tests {
         assert!(snapshot.iter().any(|q| q.market == "CN"));
         assert!(snapshot.iter().any(|q| q.market == "HK"));
         assert!(!snapshot.iter().any(|q| q.market == "US"));
+    }
+
+    #[test]
+    fn quote_persist_is_throttled_and_flushed_on_shutdown() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "quant-desktop-cache-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let db = Arc::new(crate::db::Database::open(dir.clone()).unwrap());
+        db.add_watch("sh600519", "CN", "贵州茅台", &[]).unwrap();
+        let cache = QuoteCache::new(db.clone());
+
+        let t0 = Instant::now();
+        // 首次拉到行情立即返回待落盘批次
+        let mut q1 = quote("CN", "sh600519");
+        q1.price = 1500.0;
+        let first = cache.queue_and_take_due_persist(&[q1], t0);
+        assert_eq!(first.as_ref().map(|v| v.len()), Some(1));
+        cache.persist_quotes(&first.unwrap());
+
+        // 节流窗口（45s）内只合并进缓冲区，不触发落盘
+        let mut q2 = quote("CN", "sh600519");
+        q2.price = 1505.0;
+        assert!(cache
+            .queue_and_take_due_persist(&[q2], t0 + Duration::from_secs(10))
+            .is_none());
+
+        let mut q3 = quote("CN", "sh600519");
+        q3.price = 1512.5;
+        assert!(cache
+            .queue_and_take_due_persist(&[q3], t0 + Duration::from_secs(20))
+            .is_none());
+
+        // 退出刷盘应把最新合并值写入 SQLite，并禁止后续后台再出队
+        cache.flush_on_shutdown();
+        let restored = db.get_cached_quotes().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert!((restored[0].price - 1512.5).abs() < 1e-6);
+
+        let mut q4 = quote("CN", "sh600519");
+        q4.price = 1520.0;
+        assert!(cache
+            .queue_and_take_due_persist(&[q4.clone()], t0 + Duration::from_secs(120))
+            .is_none());
+
+        // 取消退出状态后恢复正常节流落盘
+        cache.cancel_shutdown();
+        let after_cancel = cache.queue_and_take_due_persist(&[q4], t0 + Duration::from_secs(120));
+        assert_eq!(after_cancel.as_ref().map(|v| v.len()), Some(1));
+
+        drop(cache);
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -438,6 +438,14 @@ pub fn run() {
     linux_backend::ensure_x11_backend();
 
     let builder = tauri::Builder::default()
+        // 单实例锁必须注册在最前面：二次启动在进入 setup、打开 SQLite 之前就会
+        // 通知已有实例唤出主窗口并直接退出，杜绝多进程并发写同一个 quant-desktop.db。
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            log::info!("Second instance detected — focusing existing main window");
+            if let Err(e) = show_main_window(app) {
+                log::warn!("Failed to focus main window on second instance: {}", e);
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         // 原生「另存为」对话框：自选导入模板让用户自己挑目录。
         .plugin(tauri_plugin_dialog::init())
@@ -608,6 +616,7 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event({
                     let db = db.clone();
+                    let cache = cache.clone();
                     move |app, event| {
                     match event.id().as_ref() {
                         "show" => {
@@ -692,8 +701,15 @@ pub fn run() {
                             if let Some(w) = app.get_webview_window("main") { let _ = w.close(); }
                             if let Some(w) = app.get_webview_window("ticker") { let _ = w.close(); }
                             let handle = app.clone();
+                            let cache = cache.clone();
                             tauri::async_runtime::spawn(async move {
-                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                // 优雅退出：等待在途 SQLite 事务完成并把待落盘行情刷盘 + WAL checkpoint，
+                                // 避免 `exit(0)` 直接截断正在写入的数据库事务。
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    cache.flush_on_shutdown();
+                                })
+                                .await;
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                                 handle.exit(0);
                             });
                         }
@@ -1051,8 +1067,15 @@ pub fn run() {
             commands::updater::is_trading_session,
             commands::log::log_event,
         ])
-        .run(tauri::generate_context!())
-        .expect("Failed to start application");
+        .build(tauri::generate_context!())
+        .expect("Failed to build application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(cache) = app_handle.try_state::<Arc<QuoteCache>>() {
+                    cache.flush_on_shutdown();
+                }
+            }
+        });
 }
 
 /// Auto-detect a local HTTP proxy (Clash/V2Ray) and set env vars for the updater
