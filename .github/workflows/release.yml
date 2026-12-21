@@ -110,7 +110,7 @@ jobs:
           releaseName: "${{ github.ref_name }}"
           releaseBody: ${{ steps.changelog.outputs.body }}
           releaseDraft: false
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-rc.') }}
           args: ${{ matrix.args }}
 
       - name: Create portable zip (Windows)

@@ -20,7 +20,7 @@ import {
   formatVolume,
   getQuotePrecision,
 } from '@/utils/format';
-import { Plus, Star } from '@lucide/vue';
+import { Plus, Star, X } from '@lucide/vue';
 import MarketTag from '@/components/watchlist/MarketTag.vue';
 
 interface HeroStat {
@@ -35,6 +35,10 @@ const workspace = useWorkspaceStore();
 const watchlist = useWatchlistStore();
 const message = useMessage();
 const addingToWatchlist = ref(false);
+
+const emit = defineEmits<{
+  close: [];
+}>();
 
 const stock = computed(() => workspace.selectedStock);
 const watchedItem = computed(() => workspace.watchedItem);
@@ -331,6 +335,16 @@ async function handleAddToWatchlist() {
           <Plus :size="12" aria-hidden="true" />
           <span>{{ addingToWatchlist ? '添加中...' : '加自选' }}</span>
         </button>
+
+        <button
+          type="button"
+          class="hero-close-btn"
+          aria-label="关闭标的图表"
+          title="关闭标的图表 (Esc)"
+          @click="emit('close')"
+        >
+          <X :size="14" aria-hidden="true" />
+        </button>
       </div>
     </template>
 
@@ -510,6 +524,30 @@ async function handleAddToWatchlist() {
   gap: 6px;
   flex-shrink: 0;
 }
+.hero-close-btn {
+  display: grid;
+  place-items: center;
+  width: 23px;
+  height: 23px;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 1px solid var(--color-border-1);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+.hero-close-btn:hover {
+  border-color: var(--color-border-2);
+  background: var(--color-surface-3);
+  color: var(--color-text-primary);
+}
+.hero-close-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
 .hero-action-btn {
   display: inline-flex;
   align-items: center;
@@ -640,6 +678,7 @@ async function handleAddToWatchlist() {
 .hero-bar--embedded .hero-actions {
   grid-area: actions;
   justify-self: end;
+  gap: 5px;
 }
 .hero-bar--embedded .hero-action-btn {
   height: 23px;

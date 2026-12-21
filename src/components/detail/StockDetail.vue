@@ -103,7 +103,7 @@ useEscapeKey(() => emit('close'));
     :class="{ 'depth-collapsed': depthCollapsed, 'no-depth': !hasDepth }"
     aria-label="个股盘口与图表"
   >
-    <HeroBar />
+    <HeroBar @close="emit('close')" />
 
     <div v-if="hasDepth || quote" class="quote-panel">
       <div class="quote-head">
