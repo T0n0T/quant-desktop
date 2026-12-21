@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.9.1-rc.4 (2026-12-22)
+
+### Fixed
+- 引入单实例锁（`tauri-plugin-single-instance`），二次启动自动唤出已有主窗口并退出，防止双开进程并发写坏 `quant-desktop.db`
+- 加固 SQLite 与行情缓存：启用 WAL 模式与 `busy_timeout`、`quote_cache` 改用 `ON CONFLICT DO UPDATE` 原地更新并在删自选时同步清理；启动改为按自选主键读取并内置表损坏/异常膨胀检测与业务表无损重建自愈
+- 盘中行情缓存落盘降频为 45 秒节流批量写入，并在托盘退出、应用退出及更新重启前执行刷盘与 WAL checkpoint
+- 对齐锁定 `tauri-plugin-opener` / `@tauri-apps/plugin-opener`（`~2.5`）与 `@tauri-apps/cli`（`~2.11.2`）版本范围，修复 `tauri build` 报 major/minor 不匹配的问题
+
 ## v1.9.1-rc.3 (2026-12-21)
 
 ### Fixed
