@@ -111,7 +111,7 @@ jobs:
           releaseBody: ${{ steps.changelog.outputs.body }}
           releaseDraft: false
           prerelease: ${{ contains(github.ref_name, '-rc.') }}
-          args: ${{ matrix.args }}
+          args: ${{ matrix.platform == 'windows-latest' && contains(github.ref_name, '-rc.') && '--target x86_64-pc-windows-msvc --bundles nsis' || matrix.args }}
 
       - name: Create portable zip (Windows)
         if: matrix.platform == 'windows-latest'
