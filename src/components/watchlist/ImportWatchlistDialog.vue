@@ -63,7 +63,7 @@ const canImport = computed(() =>
   && !parseError.value
   && !importing.value,
 );
-/** 导入完成后同一个文件不该再点一次「开始导入」—— 换文件会清空结果。 */
+/** 导入完成后未改动输入时保留结果与「完成」按钮，避免误点重复提交；编辑/清空文本或换文件会清空结果。 */
 const done = computed(() => results.value.length > 0);
 
 function reset() {
@@ -117,7 +117,7 @@ async function downloadTemplate() {
 }
 
 function pickFile() {
-  if (importing.value || done.value) return;
+  if (importing.value) return;
   fileInput.value?.click();
 }
 
@@ -171,7 +171,7 @@ function onFileChange(e: Event) {
 
 function onDrop(e: DragEvent) {
   dragging.value = false;
-  if (importing.value || done.value) return;
+  if (importing.value) return;
   const file = e.dataTransfer?.files?.[0];
   if (file) void readFile(file);
 }
@@ -188,7 +188,7 @@ function onPasteInput() {
 }
 
 function clearPaste() {
-  if (importing.value || done.value) return;
+  if (importing.value) return;
   pasteText.value = '';
   parseError.value = '';
   results.value = [];
@@ -272,7 +272,7 @@ function rowTitle(r: ImportRowResult): string {
 
           <div
             class="paste-wrap"
-            :class="{ 'is-dragging': dragging, 'is-disabled': importing || done }"
+            :class="{ 'is-dragging': dragging, 'is-disabled': importing }"
             @dragover.prevent="dragging = true"
             @dragleave="dragging = false"
             @drop.prevent="onDrop"
@@ -287,11 +287,11 @@ function rowTitle(r: ImportRowResult): string {
               autocomplete="off"
               aria-label="粘贴股票代码或名称"
               placeholder="在这里粘贴股票代码或名称，例如：&#10;600519 贵州茅台&#10;300750&#10;宁德时代"
-              :readonly="importing || done"
+              :readonly="importing"
               @input="onPasteInput"
             ></textarea>
             <button
-              v-if="pasteText && !importing && !done"
+              v-if="pasteText && !importing"
               type="button"
               class="paste-clear"
               title="清空粘贴内容"
@@ -338,7 +338,7 @@ function rowTitle(r: ImportRowResult): string {
             <button
               type="button"
               class="link-btn"
-              :disabled="importing || done"
+              :disabled="importing"
               @click="pickFile"
             >
               <FileUp :size="14" aria-hidden="true" />
