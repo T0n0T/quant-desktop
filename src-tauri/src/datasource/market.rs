@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{Datelike, Duration, FixedOffset, NaiveDate, Timelike, Utc, Weekday};
 use encoding_rs::GBK;
@@ -31,8 +32,11 @@ pub struct MarketOverviewClient {
     /// 当日那条每次轮询都要新值,走 `MINUTE_QUERY` 的小响应。
     prev_day: Mutex<Option<Arc<PrevDayCurves>>>,
     /// 市场环境与情绪周期的按日缓存底座（前5日涨停梯队、昨日涨停池代码、
-    /// 沪深300 / 国证2000 历史日K）。按 `trade_date` 失效，每天只拉一次。
-    regime_baseline: Mutex<Option<Arc<RegimeDailyBaseline>>>,
+    /// 沪深300 / 国证2000 历史日K）。仅关键字段全部齐备时整日锁死；
+    /// 缺失任意字段时保留已拿到的部分数据并按短退避补拉缺失项。
+    regime_baseline: Mutex<Option<RegimeBaselineCache>>,
+    /// 串行化底座拉取/补拉，避免并发概览请求同时击穿缓存重复打东财/腾讯。
+    regime_baseline_fetch_lock: tokio::sync::Mutex<()>,
 }
 
 /// 成交额较昨日同期对比结果：增量（元）与量比（今日 / 昨日同期）。
@@ -66,12 +70,122 @@ pub struct LimitUpPool {
 }
 
 /// 按交易日缓存的环境/情绪历史底座（不随盘中轮询变化）。
+#[derive(Debug, Clone)]
 struct RegimeDailyBaseline {
     for_trade_date: NaiveDate,
     prev5_limits: Vec<DailyLimitStats>,
     prev_day_limit_stocks: Vec<PoolStock>,
     csi300_history: Vec<(NaiveDate, f64)>,
     cn2000_history: Vec<(NaiveDate, f64)>,
+}
+
+impl RegimeDailyBaseline {
+    fn empty(for_trade_date: NaiveDate) -> Self {
+        Self {
+            for_trade_date,
+            prev5_limits: Vec::new(),
+            prev_day_limit_stocks: Vec::new(),
+            csi300_history: Vec::new(),
+            cn2000_history: Vec::new(),
+        }
+    }
+
+    fn has_prev5_limits(&self) -> bool {
+        self.prev5_limits.len() >= 5
+    }
+
+    fn has_prev_day_stocks(&self) -> bool {
+        !self.prev_day_limit_stocks.is_empty()
+    }
+
+    fn has_csi300(&self) -> bool {
+        !self.csi300_history.is_empty()
+    }
+
+    fn has_cn2000(&self) -> bool {
+        !self.cn2000_history.is_empty()
+    }
+
+    /// 关键底座全部齐备（前 5 日涨停梯队、昨日涨停池代码、沪深300/国证2000 日K）
+    /// 时才认为完整；任一缺失都允许下轮按短退避补拉。
+    fn is_complete(&self) -> bool {
+        self.has_prev5_limits()
+            && self.has_prev_day_stocks()
+            && self.has_csi300()
+            && self.has_cn2000()
+    }
+}
+
+/// 历史底座的内存缓存条目：
+/// - 全部关键字段齐备且历史涨停池无更近日期缺口时整日锁死；
+/// - 任一字段缺失或更近日期探测失败时，保留已拿到的数据并按短退避补拉缺失项。
+#[derive(Debug, Clone)]
+struct RegimeBaselineCache {
+    baseline: Arc<RegimeDailyBaseline>,
+    /// 已确认的非交易日（接口正常返回 `tc == 0` 或 `rc == 0 && data == null`），
+    /// 补拉时直接跳过，避免对节假日反复请求。
+    confirmed_holidays: BTreeSet<NaiveDate>,
+    /// 是否存在比当前 `prev5_limits` 最老一天更新、且既非已查交易日也非已确认休市日的日期
+    /// （如昨日限流失败但前第 2~6 日成功）；为 true 时不允许锁死前 5 日底座。
+    prev5_has_newer_gap: bool,
+    /// `prev_day_limit_stocks` 对应的交易日；若后续补拉到更新的昨日需刷新股票池。
+    prev_day_stocks_date: Option<NaiveDate>,
+    last_attempt: Instant,
+    stalled_attempts: u32,
+}
+
+impl RegimeBaselineCache {
+    fn is_prev5_locked(&self) -> bool {
+        self.baseline.has_prev5_limits() && !self.prev5_has_newer_gap
+    }
+
+    fn is_prev_day_stocks_locked(&self) -> bool {
+        let latest_prev_date = self.baseline.prev5_limits.last().map(|d| d.trade_date);
+        self.baseline.has_prev_day_stocks()
+            && latest_prev_date.is_some()
+            && self.prev_day_stocks_date == latest_prev_date
+    }
+
+    fn is_locked_for_day(&self) -> bool {
+        self.baseline.is_complete()
+            && self.is_prev5_locked()
+            && self.is_prev_day_stocks_locked()
+    }
+
+    fn should_use_cached(&self, trade_date: NaiveDate, now: Instant) -> bool {
+        if self.baseline.for_trade_date != trade_date {
+            return false;
+        }
+        if self.is_locked_for_day() {
+            return true;
+        }
+        now.saturating_duration_since(self.last_attempt)
+            < regime_baseline_retry_backoff(self.stalled_attempts)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LimitPoolProbeOutcome {
+    TradingDay(DailyLimitStats),
+    NonTradingDay,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct Prev5ProbeResult {
+    prev5_limits: Vec<DailyLimitStats>,
+    confirmed_holidays: BTreeSet<NaiveDate>,
+    prev5_has_newer_gap: bool,
+    yesterday_confirmed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Prev5LimitFetchResult {
+    prev5_limits: Vec<DailyLimitStats>,
+    prev_day_limit_stocks: Vec<PoolStock>,
+    prev_day_stocks_date: Option<NaiveDate>,
+    confirmed_holidays: BTreeSet<NaiveDate>,
+    prev5_has_newer_gap: bool,
 }
 
 /// 腾讯极简 `s_` 实时报价片段（用于沪深300/国证2000 盘中价与昨日涨停溢价）。
@@ -116,6 +230,26 @@ const REGIME_CN2000_CODE: &str = "sz399303";
 /// getTopicZDFenBu 的 ut token
 const BREADTH_UT: &str = "7eea3edcaed734bea9cbfc24409ed989";
 
+/// 东财历史涨停池探测的最大并发度。
+/// `fetch_regime_bundle` 同刻还会并发拉今日涨停/跌停/炸板三池，
+/// 历史探测限制在 2 并发，减少对 `push2ex.eastmoney.com` 的瞬时冲击。
+const PREV5_LIMIT_PROBE_CONCURRENCY: usize = 2;
+/// 单次补拉历史涨停池累计报错上限，达到后提前结束本轮并等待短退避。
+const PREV5_LIMIT_MAX_ATTEMPT_ERRORS: usize = 3;
+
+/// 历史底座未补齐时的渐进短退避：
+/// 首次缺数等 30s（下一次 60s 概览轮询立即补拉），连续无进展拉长至 90s / 180s / 300s，
+/// 避免持续限流或断网时每轮高频重试。
+fn regime_baseline_retry_backoff(stalled_attempts: u32) -> StdDuration {
+    let secs = match stalled_attempts {
+        0 | 1 => 30,
+        2 => 90,
+        3 => 180,
+        _ => 300,
+    };
+    StdDuration::from_secs(secs)
+}
+
 /// 板块榜单条数的合法区间。设置页的「自定义」输入框与后端共用这一对边界 ——
 /// 前端限位只是为了不让人填出离谱的值，真正的兜底在 `clamp_top_n`:
 /// IPC 参数是前端传来的，不能假设它已经被校验过。
@@ -150,6 +284,7 @@ impl MarketOverviewClient {
         Self {
             prev_day: Mutex::new(None),
             regime_baseline: Mutex::new(None),
+            regime_baseline_fetch_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -452,24 +587,13 @@ impl MarketOverviewClient {
     }
 
     async fn get_eastmoney_json(&self, url: &str, what: &str) -> Option<serde_json::Value> {
-        let resp = headers::with_browser_headers(
-            super::shared_client().get(url),
-            "https://quote.eastmoney.com/",
-        )
-        .send()
-        .await
-        .map_err(|e| log::debug!("[market] {}请求失败: {:#}", what, e))
-        .ok()?;
-
-        if !resp.status().is_success() {
-            log::debug!("[market] {} HTTP {}", what, resp.status());
-            return None;
+        match fetch_eastmoney_json_with_reason(url).await {
+            Ok(body) => Some(body),
+            Err(reason) => {
+                log::debug!("[market] {}{}", what, reason);
+                None
+            }
         }
-
-        resp.json()
-            .await
-            .map_err(|e| log::debug!("[market] {}解析失败: {}", what, e))
-            .ok()
     }
 
     async fn fetch_limit_up_pool(&self, date: NaiveDate, full: bool) -> Option<LimitUpPool> {
@@ -481,6 +605,41 @@ impl MarketOverviewClient {
         );
         let body = self.get_eastmoney_json(&url, "涨停池").await?;
         parse_zt_pool(&body, date)
+    }
+
+    async fn fetch_prev_day_limit_stocks(&self, date: NaiveDate) -> Option<Vec<PoolStock>> {
+        let d = date.format("%Y%m%d");
+        let url = format!(
+            "{}/getTopicZTPool?ut={}&dpt=wz.ztzt&Pageindex=0&pagesize=500&sort=lbc:desc&date={}",
+            EASTMONEY_PUSH2EX, BREADTH_UT, d
+        );
+        match fetch_eastmoney_json_with_reason(&url).await {
+            Ok(body) => match parse_zt_pool(&body, date) {
+                Some(pool) if !pool.stocks.is_empty() => Some(pool.stocks),
+                Some(pool) => {
+                    crate::logging::warn_throttled("market.regime.prev_day_zt_pool", || {
+                        format!(
+                            "[market] 昨日涨停池({})股票列表为空 (tc={})",
+                            d, pool.total_count
+                        )
+                    });
+                    None
+                }
+                None => {
+                    let rc = body.get("rc").and_then(|v| v.as_i64());
+                    crate::logging::warn_throttled("market.regime.prev_day_zt_pool", || {
+                        format!("[market] 昨日涨停池({})响应结构异常 (rc={:?})", d, rc)
+                    });
+                    None
+                }
+            },
+            Err(reason) => {
+                crate::logging::warn_throttled("market.regime.prev_day_zt_pool", || {
+                    format!("[market] 昨日涨停池({})获取失败: {}", d, reason)
+                });
+                None
+            }
+        }
     }
 
     async fn fetch_limit_down_count(&self, date: NaiveDate) -> Option<u32> {
@@ -511,106 +670,177 @@ impl MarketOverviewClient {
         parse_tencent_index_kline(&body, code)
     }
 
+    fn cached_regime_baseline_if_fresh(
+        &self,
+        trade_date: NaiveDate,
+        now: Instant,
+    ) -> Option<Arc<RegimeDailyBaseline>> {
+        self.regime_baseline.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|c| c.should_use_cached(trade_date, now))
+                .map(|c| c.baseline.clone())
+        })
+    }
+
     /// 按 `trade_date` 缓存的历史底座：前 5 个交易日涨停梯队 + 昨日涨停股完整池 + 沪深300/国证2000 日 K。
+    /// 只有四个关键字段全部齐备且前 5 日无更近缺口时才锁死整日缓存；任一缺失保留已有部分并按短退避补拉缺失项。
     async fn regime_daily_baseline(&self, trade_date: NaiveDate) -> Arc<RegimeDailyBaseline> {
-        if let Some(cached) = self.regime_baseline.lock().ok().and_then(|g| g.clone()) {
-            if cached.for_trade_date == trade_date {
-                return cached;
-            }
+        if let Some(cached) = self.cached_regime_baseline_if_fresh(trade_date, Instant::now()) {
+            return cached;
         }
 
-        let (csi300_history, cn2000_history, (prev5_limits, prev_day_limit_stocks)) = tokio::join!(
-            self.fetch_index_daily_kline(REGIME_CSI300_CODE),
-            self.fetch_index_daily_kline(REGIME_CN2000_CODE),
-            self.fetch_prev5_limit_history(trade_date),
+        let _fetch_guard = self.regime_baseline_fetch_lock.lock().await;
+        if let Some(cached) = self.cached_regime_baseline_if_fresh(trade_date, Instant::now()) {
+            return cached;
+        }
+
+        let prev_cache = self
+            .regime_baseline
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|c| c.baseline.for_trade_date == trade_date);
+
+        let existing_baseline = prev_cache
+            .as_ref()
+            .map(|c| c.baseline.as_ref().clone())
+            .unwrap_or_else(|| RegimeDailyBaseline::empty(trade_date));
+
+        let need_csi300 = !existing_baseline.has_csi300();
+        let need_cn2000 = !existing_baseline.has_cn2000();
+        let need_prev5 = prev_cache.as_ref().map_or(true, |c| !c.is_prev5_locked());
+        let need_prev_day_stocks = prev_cache
+            .as_ref()
+            .map_or(true, |c| !c.is_prev_day_stocks_locked());
+
+        let existing_prev5: BTreeMap<NaiveDate, DailyLimitStats> = existing_baseline
+            .prev5_limits
+            .iter()
+            .cloned()
+            .map(|s| (s.trade_date, s))
+            .collect();
+        let existing_holidays = prev_cache
+            .as_ref()
+            .map(|c| c.confirmed_holidays.clone())
+            .unwrap_or_default();
+        let existing_stocks_date = prev_cache.as_ref().and_then(|c| c.prev_day_stocks_date);
+        let existing_stocks = existing_baseline.prev_day_limit_stocks.clone();
+
+        let (csi300_history, cn2000_history, limits_res) = tokio::join!(
+            async {
+                if need_csi300 {
+                    self.fetch_index_daily_kline(REGIME_CSI300_CODE).await
+                } else {
+                    existing_baseline.csi300_history.clone()
+                }
+            },
+            async {
+                if need_cn2000 {
+                    self.fetch_index_daily_kline(REGIME_CN2000_CODE).await
+                } else {
+                    existing_baseline.cn2000_history.clone()
+                }
+            },
+            async {
+                if need_prev5 {
+                    self.fetch_prev5_limit_history(
+                        trade_date,
+                        &existing_prev5,
+                        &existing_holidays,
+                        existing_stocks_date,
+                        &existing_stocks,
+                    )
+                    .await
+                } else if need_prev_day_stocks {
+                    let latest_prev_date =
+                        existing_baseline.prev5_limits.last().map(|d| d.trade_date);
+                    let prev_day_limit_stocks = match latest_prev_date {
+                        Some(yesterday) => self
+                            .fetch_prev_day_limit_stocks(yesterday)
+                            .await
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    let prev_day_stocks_date =
+                        (!prev_day_limit_stocks.is_empty()).then_some(latest_prev_date).flatten();
+                    Prev5LimitFetchResult {
+                        prev5_limits: existing_baseline.prev5_limits.clone(),
+                        prev_day_limit_stocks,
+                        prev_day_stocks_date,
+                        confirmed_holidays: existing_holidays,
+                        prev5_has_newer_gap: false,
+                    }
+                } else {
+                    Prev5LimitFetchResult {
+                        prev5_limits: existing_baseline.prev5_limits.clone(),
+                        prev_day_limit_stocks: existing_stocks,
+                        prev_day_stocks_date: existing_stocks_date,
+                        confirmed_holidays: existing_holidays,
+                        prev5_has_newer_gap: false,
+                    }
+                }
+            },
         );
 
-        let has_data = !prev5_limits.is_empty()
-            || !csi300_history.is_empty()
-            || !cn2000_history.is_empty();
-        let baseline = Arc::new(RegimeDailyBaseline {
-            for_trade_date: trade_date,
-            prev5_limits,
-            prev_day_limit_stocks,
+        let updated = build_updated_baseline_cache(
+            trade_date,
+            prev_cache.as_ref(),
             csi300_history,
             cn2000_history,
-        });
-
-        // 仅当至少拿到部分历史数据时才写入当日缓存，防止首次断网把空底座锁死一整天。
-        if has_data {
-            if let Ok(mut guard) = self.regime_baseline.lock() {
-                *guard = Some(baseline.clone());
-            }
+            limits_res,
+            Instant::now(),
+        );
+        let baseline = updated.baseline.clone();
+        if let Ok(mut guard) = self.regime_baseline.lock() {
+            *guard = Some(updated);
         }
         baseline
     }
 
-    /// 向前探测最近 5 个有涨停记录的交易日（自动跳过周末；遇到长假自动扩展第二批），
-    /// 并对最近一个交易日（昨日）补拉完整涨停股代码用于晋级率与溢价计算。
+    /// 向前探测最近 5 个有涨停记录的交易日（限制低并发、自动跳过周末与已确认休市日），
+    /// 并对已确认的最近一个交易日（昨日）补拉完整涨停股代码用于晋级率与溢价计算。
     async fn fetch_prev5_limit_history(
         &self,
         trade_date: NaiveDate,
-    ) -> (Vec<DailyLimitStats>, Vec<PoolStock>) {
+        existing_found: &BTreeMap<NaiveDate, DailyLimitStats>,
+        existing_holidays: &BTreeSet<NaiveDate>,
+        existing_stocks_date: Option<NaiveDate>,
+        existing_stocks: &[PoolStock],
+    ) -> Prev5LimitFetchResult {
         let candidate_weekdays = previous_weekdays(trade_date, 16);
-        let mut found: BTreeMap<NaiveDate, DailyLimitStats> = BTreeMap::new();
+        let probe_res = probe_prev5_with(
+            &candidate_weekdays,
+            existing_found,
+            existing_holidays,
+            PREV5_LIMIT_PROBE_CONCURRENCY,
+            probe_historical_zt_day,
+        )
+        .await;
 
-        // 第一批探最近 6 个工作日（常规交易周 1 次 RTT 即收齐 5 日）；不足 5 日再补探长假前。
-        for chunk in [&candidate_weekdays[..6], &candidate_weekdays[6..]] {
-            if found.len() >= 5 || chunk.is_empty() {
-                break;
-            }
-            let mut set = tokio::task::JoinSet::new();
-            for &day in chunk {
-                let d_str = day.format("%Y%m%d").to_string();
-                let url = format!(
-                    "{}/getTopicZTPool?ut={}&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=lbc:desc&date={}",
-                    EASTMONEY_PUSH2EX, BREADTH_UT, d_str
-                );
-                set.spawn(async move {
-                    let resp = headers::with_browser_headers(
-                        super::shared_client().get(&url),
-                        "https://quote.eastmoney.com/",
-                    )
-                    .send()
-                    .await
-                    .ok()?;
-                    if !resp.status().is_success() {
-                        return None;
-                    }
-                    let body: serde_json::Value = resp.json().await.ok()?;
-                    let pool = parse_zt_pool(&body, day)?;
-                    // 东财历史涨停池响应里的 `qdate` 恒为最新交易日，真正区分交易日与
-                    // 休市日的是 `tc > 0`（周末/节假日返回 tc=0、pool=[]）。
-                    (pool.total_count > 0).then_some(DailyLimitStats {
-                        trade_date: day,
-                        limit_up_count: pool.total_count,
-                        max_board: pool.max_board,
-                    })
-                });
-            }
-            while let Some(res) = set.join_next().await {
-                if let Ok(Some(stat)) = res {
-                    found.insert(stat.trade_date, stat);
+        let (prev_day_limit_stocks, prev_day_stocks_date) = match probe_res.prev5_limits.last() {
+            Some(yesterday) if probe_res.yesterday_confirmed => {
+                if existing_stocks_date == Some(yesterday.trade_date) && !existing_stocks.is_empty()
+                {
+                    (existing_stocks.to_vec(), existing_stocks_date)
+                } else if let Some(stocks) =
+                    self.fetch_prev_day_limit_stocks(yesterday.trade_date).await
+                {
+                    (stocks, Some(yesterday.trade_date))
+                } else {
+                    (Vec::new(), None)
                 }
             }
-        }
-
-        let mut prev5: Vec<DailyLimitStats> = found.into_values().collect();
-        if prev5.len() > 5 {
-            let start = prev5.len() - 5;
-            prev5 = prev5[start..].to_vec();
-        }
-
-        let prev_day_stocks = match prev5.last() {
-            Some(yesterday) => self
-                .fetch_limit_up_pool(yesterday.trade_date, true)
-                .await
-                .map(|p| p.stocks)
-                .unwrap_or_default(),
-            None => Vec::new(),
+            _ => (existing_stocks.to_vec(), existing_stocks_date),
         };
 
-        (prev5, prev_day_stocks)
+        Prev5LimitFetchResult {
+            prev5_limits: probe_res.prev5_limits,
+            prev_day_limit_stocks,
+            prev_day_stocks_date,
+            confirmed_holidays: probe_res.confirmed_holidays,
+            prev5_has_newer_gap: probe_res.prev5_has_newer_gap,
+        }
     }
 
     /// 批量拉取腾讯极简 `s_` 实时报价（自动按 60 只分片并行）。
@@ -981,6 +1211,231 @@ fn previous_weekdays(date: NaiveDate, count: usize) -> Vec<NaiveDate> {
         }
     }
     out
+}
+
+async fn fetch_eastmoney_json_with_reason(url: &str) -> Result<serde_json::Value, String> {
+    let resp = headers::with_browser_headers(
+        super::shared_client().get(url),
+        "https://quote.eastmoney.com/",
+    )
+    .send()
+    .await
+    .map_err(|e| format!("请求失败: {:#}", e))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status));
+    }
+
+    resp.json()
+        .await
+        .map_err(|e| format!("JSON 解析失败: {}", e))
+}
+
+/// 将单日历史涨停池响应分类为：有效交易日 / 确认休市日 / 异常失败。
+fn classify_zt_pool_probe_response(
+    body: &serde_json::Value,
+    day: NaiveDate,
+) -> LimitPoolProbeOutcome {
+    if let Some(pool) = parse_zt_pool(body, day) {
+        if pool.total_count > 0 {
+            return LimitPoolProbeOutcome::TradingDay(DailyLimitStats {
+                trade_date: day,
+                limit_up_count: pool.total_count,
+                max_board: pool.max_board,
+            });
+        }
+        // 东财历史涨停池响应里的 `qdate` 恒为最新交易日，真正区分交易日与
+        // 休市日的是 `tc > 0`（周末/节假日返回 tc=0、pool=[]）。
+        return LimitPoolProbeOutcome::NonTradingDay;
+    }
+
+    // 东财在部分休市日会返回 `{"rc": 0, "data": null}`，不应视为请求失败。
+    let rc = body.get("rc").and_then(|v| v.as_i64());
+    if rc == Some(0) && body.get("data").is_some_and(|v| v.is_null()) {
+        return LimitPoolProbeOutcome::NonTradingDay;
+    }
+
+    LimitPoolProbeOutcome::Failed(format!("响应结构异常 (rc={:?})", rc))
+}
+
+async fn probe_historical_zt_day(day: NaiveDate) -> LimitPoolProbeOutcome {
+    let d_str = day.format("%Y%m%d").to_string();
+    let url = format!(
+        "{}/getTopicZTPool?ut={}&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=lbc:desc&date={}",
+        EASTMONEY_PUSH2EX, BREADTH_UT, d_str
+    );
+    let outcome = match fetch_eastmoney_json_with_reason(&url).await {
+        Ok(body) => classify_zt_pool_probe_response(&body, day),
+        Err(reason) => LimitPoolProbeOutcome::Failed(reason),
+    };
+    if let LimitPoolProbeOutcome::Failed(ref reason) = outcome {
+        crate::logging::warn_throttled("market.regime.prev5_zt_pool", || {
+            format!("[market] 历史涨停池({})获取失败: {}", d_str, reason)
+        });
+    }
+    outcome
+}
+
+/// 分批低并发探测前 5 个交易日的涨停梯队：
+/// - 每批最多 `max_concurrency` 并发，按时间倒序（最新日优先）补拉；
+/// - 跳过已命中的交易日与已确认休市日；
+/// - 整批全部报错或累计报错达上限时立刻熔断，避免限流/断网时打满 16 天并拖慢返回。
+async fn probe_prev5_with<F, Fut>(
+    candidate_weekdays: &[NaiveDate],
+    existing_found: &BTreeMap<NaiveDate, DailyLimitStats>,
+    existing_holidays: &BTreeSet<NaiveDate>,
+    max_concurrency: usize,
+    probe: F,
+) -> Prev5ProbeResult
+where
+    F: Fn(NaiveDate) -> Fut,
+    Fut: std::future::Future<Output = LimitPoolProbeOutcome> + Send + 'static,
+{
+    let concurrency = max_concurrency.max(1);
+    let mut found = existing_found.clone();
+    let mut holidays = existing_holidays.clone();
+    let mut attempted: BTreeSet<NaiveDate> = BTreeSet::new();
+    let mut total_errors = 0usize;
+
+    loop {
+        let cutoff = if found.len() >= 5 {
+            found.keys().rev().nth(4).copied()
+        } else {
+            None
+        };
+
+        let limit = if cutoff.is_some() {
+            concurrency
+        } else {
+            (5 - found.len()).min(concurrency)
+        };
+
+        let batch: Vec<NaiveDate> = candidate_weekdays
+            .iter()
+            .copied()
+            .filter(|day| {
+                if let Some(oldest_top5) = cutoff {
+                    if *day <= oldest_top5 {
+                        return false;
+                    }
+                }
+                !found.contains_key(day) && !holidays.contains(day) && !attempted.contains(day)
+            })
+            .take(limit)
+            .collect();
+
+        if batch.is_empty() {
+            break;
+        }
+
+        let wave_size = batch.len();
+        let mut set = tokio::task::JoinSet::new();
+        for day in batch {
+            attempted.insert(day);
+            let fut = probe(day);
+            set.spawn(async move { (day, fut.await) });
+        }
+
+        let mut wave_errors = 0usize;
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok((day, LimitPoolProbeOutcome::TradingDay(stat))) => {
+                    found.insert(day, stat);
+                }
+                Ok((day, LimitPoolProbeOutcome::NonTradingDay)) => {
+                    holidays.insert(day);
+                }
+                Ok((_, LimitPoolProbeOutcome::Failed(_))) | Err(_) => {
+                    wave_errors += 1;
+                    total_errors += 1;
+                }
+            }
+        }
+
+        if wave_errors == wave_size || total_errors >= PREV5_LIMIT_MAX_ATTEMPT_ERRORS {
+            break;
+        }
+    }
+
+    let mut prev5: Vec<DailyLimitStats> = found.values().cloned().collect();
+    if prev5.len() > 5 {
+        let start = prev5.len() - 5;
+        prev5 = prev5[start..].to_vec();
+    }
+
+    let prev5_has_newer_gap = if prev5.len() < 5 {
+        true
+    } else {
+        let oldest_kept = prev5[0].trade_date;
+        candidate_weekdays
+            .iter()
+            .any(|&d| d > oldest_kept && !found.contains_key(&d) && !holidays.contains(&d))
+    };
+
+    let yesterday_confirmed = prev5.last().is_some_and(|y| {
+        !candidate_weekdays
+            .iter()
+            .any(|&d| d > y.trade_date && !holidays.contains(&d))
+    });
+
+    Prev5ProbeResult {
+        prev5_limits: prev5,
+        confirmed_holidays: holidays,
+        prev5_has_newer_gap,
+        yesterday_confirmed,
+    }
+}
+
+fn build_updated_baseline_cache(
+    trade_date: NaiveDate,
+    prev_cache: Option<&RegimeBaselineCache>,
+    csi300_history: Vec<(NaiveDate, f64)>,
+    cn2000_history: Vec<(NaiveDate, f64)>,
+    limits: Prev5LimitFetchResult,
+    now: Instant,
+) -> RegimeBaselineCache {
+    let prev = prev_cache.filter(|c| c.baseline.for_trade_date == trade_date);
+    let baseline = Arc::new(RegimeDailyBaseline {
+        for_trade_date: trade_date,
+        prev5_limits: limits.prev5_limits,
+        prev_day_limit_stocks: limits.prev_day_limit_stocks,
+        csi300_history,
+        cn2000_history,
+    });
+
+    let mut next = RegimeBaselineCache {
+        baseline,
+        confirmed_holidays: limits.confirmed_holidays,
+        prev5_has_newer_gap: limits.prev5_has_newer_gap,
+        prev_day_stocks_date: limits.prev_day_stocks_date,
+        last_attempt: now,
+        stalled_attempts: 0,
+    };
+
+    if next.is_locked_for_day() {
+        return next;
+    }
+
+    next.stalled_attempts = match prev {
+        None => 1,
+        Some(old) => {
+            let made_progress = (!old.baseline.has_csi300() && next.baseline.has_csi300())
+                || (!old.baseline.has_cn2000() && next.baseline.has_cn2000())
+                || next.baseline.prev5_limits != old.baseline.prev5_limits
+                || next.confirmed_holidays.len() > old.confirmed_holidays.len()
+                || (old.prev5_has_newer_gap && !next.prev5_has_newer_gap)
+                || (!old.baseline.has_prev_day_stocks() && next.baseline.has_prev_day_stocks())
+                || (next.prev_day_stocks_date > old.prev_day_stocks_date
+                    && next.baseline.has_prev_day_stocks());
+            if made_progress {
+                1
+            } else {
+                old.stalled_attempts.saturating_add(1)
+            }
+        }
+    };
+    next
 }
 
 /// 解析东财 `qdate` 字段（兼容整数 `20261218` 与字符串 `"20261218"`）。
@@ -1649,6 +2104,329 @@ v_s_sz000586="51~汇源通信~000586~12.39~1.13~10.04~435~531~~23~GP-A~";"#;
                 NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
                 NaiveDate::from_ymd_opt(2026, 12, 9).unwrap(),
             ]
+        );
+    }
+
+    fn sample_limit_stat(y: i32, m: u32, d: u32, count: usize) -> DailyLimitStats {
+        DailyLimitStats {
+            trade_date: NaiveDate::from_ymd_opt(y, m, d).unwrap(),
+            limit_up_count: count,
+            max_board: 4,
+        }
+    }
+
+    fn sample_pool_stock() -> PoolStock {
+        PoolStock {
+            code: "600376".to_string(),
+            tencent_code: "sh600376".to_string(),
+        }
+    }
+
+    #[test]
+    fn classify_zt_pool_probe_handles_trading_holiday_and_error() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let trading = serde_json::json!({
+            "rc": 0,
+            "data": { "tc": 52, "pool": [{ "c": "600376", "m": 1, "lbc": 5 }] }
+        });
+        assert_eq!(
+            classify_zt_pool_probe_response(&trading, day),
+            LimitPoolProbeOutcome::TradingDay(DailyLimitStats {
+                trade_date: day,
+                limit_up_count: 52,
+                max_board: 5,
+            })
+        );
+
+        let holiday_tc0 = serde_json::json!({
+            "rc": 0,
+            "data": { "tc": 0, "pool": [] }
+        });
+        assert_eq!(
+            classify_zt_pool_probe_response(&holiday_tc0, day),
+            LimitPoolProbeOutcome::NonTradingDay
+        );
+
+        let holiday_null = serde_json::json!({ "rc": 0, "data": null });
+        assert_eq!(
+            classify_zt_pool_probe_response(&holiday_null, day),
+            LimitPoolProbeOutcome::NonTradingDay
+        );
+
+        let err_payload = serde_json::json!({ "rc": 100, "data": null });
+        assert!(matches!(
+            classify_zt_pool_probe_response(&err_payload, day),
+            LimitPoolProbeOutcome::Failed(_)
+        ));
+    }
+
+    /// 复现 Windows 半残缓存锁死 bug：双指数成功但前 5 日涨停池失败时，
+    /// 不应锁死整日缓存，而是先走短退避（30s），退避过后允许补拉；
+    /// 连续无进展则拉长退避，一旦补齐或有进展立刻重置。
+    #[test]
+    fn regime_baseline_partial_cache_is_not_locked_and_respects_backoff() {
+        let trade_date = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let t0 = Instant::now();
+        let idx = vec![(NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(), 3984.15)];
+
+        let partial = build_updated_baseline_cache(
+            trade_date,
+            None,
+            idx.clone(),
+            idx.clone(),
+            Prev5LimitFetchResult {
+                prev5_limits: Vec::new(),
+                prev_day_limit_stocks: Vec::new(),
+                prev_day_stocks_date: None,
+                confirmed_holidays: BTreeSet::new(),
+                prev5_has_newer_gap: true,
+            },
+            t0,
+        );
+        assert!(!partial.is_locked_for_day());
+        assert_eq!(partial.stalled_attempts, 1);
+        assert!(
+            partial.should_use_cached(trade_date, t0 + StdDuration::from_secs(10)),
+            "30s 短退避内复用已有双指数，不重复打接口"
+        );
+        assert!(
+            !partial.should_use_cached(trade_date, t0 + StdDuration::from_secs(30)),
+            "30s 退避结束后允许下轮补拉缺失的涨停梯队"
+        );
+
+        // 第二次依然没补到数据 -> 渐进退避到 90s
+        let t1 = t0 + StdDuration::from_secs(60);
+        let still_partial = build_updated_baseline_cache(
+            trade_date,
+            Some(&partial),
+            idx.clone(),
+            idx.clone(),
+            Prev5LimitFetchResult {
+                prev5_limits: Vec::new(),
+                prev_day_limit_stocks: Vec::new(),
+                prev_day_stocks_date: None,
+                confirmed_holidays: BTreeSet::new(),
+                prev5_has_newer_gap: true,
+            },
+            t1,
+        );
+        assert_eq!(still_partial.stalled_attempts, 2);
+        assert!(still_partial.should_use_cached(trade_date, t1 + StdDuration::from_secs(60)));
+        assert!(!still_partial.should_use_cached(trade_date, t1 + StdDuration::from_secs(90)));
+
+        // 第三次补回了 5 日梯队但昨日股票池仍失败 -> 有进展，退避重置回 30s，且仍不锁死
+        let t2 = t1 + StdDuration::from_secs(95);
+        let prev5 = vec![
+            sample_limit_stat(2026, 12, 14, 50),
+            sample_limit_stat(2026, 12, 15, 55),
+            sample_limit_stat(2026, 12, 16, 60),
+            sample_limit_stat(2026, 12, 17, 65),
+            sample_limit_stat(2026, 12, 18, 70),
+        ];
+        let partial_progress = build_updated_baseline_cache(
+            trade_date,
+            Some(&still_partial),
+            idx.clone(),
+            idx.clone(),
+            Prev5LimitFetchResult {
+                prev5_limits: prev5.clone(),
+                prev_day_limit_stocks: Vec::new(),
+                prev_day_stocks_date: None,
+                confirmed_holidays: BTreeSet::new(),
+                prev5_has_newer_gap: false,
+            },
+            t2,
+        );
+        assert!(partial_progress.is_prev5_locked());
+        assert!(!partial_progress.is_prev_day_stocks_locked());
+        assert!(!partial_progress.is_locked_for_day());
+        assert_eq!(partial_progress.stalled_attempts, 1);
+
+        // 第四次昨日股票池也补齐 -> 四个关键字段齐全，整日锁死
+        let t3 = t2 + StdDuration::from_secs(60);
+        let complete = build_updated_baseline_cache(
+            trade_date,
+            Some(&partial_progress),
+            idx.clone(),
+            idx,
+            Prev5LimitFetchResult {
+                prev5_limits: prev5,
+                prev_day_limit_stocks: vec![sample_pool_stock()],
+                prev_day_stocks_date: Some(NaiveDate::from_ymd_opt(2026, 12, 18).unwrap()),
+                confirmed_holidays: BTreeSet::new(),
+                prev5_has_newer_gap: false,
+            },
+            t3,
+        );
+        assert!(complete.is_locked_for_day());
+        assert!(complete.should_use_cached(trade_date, t3 + StdDuration::from_secs(8 * 3600)));
+
+        // 跨交易日立刻失效
+        let next_day = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        assert!(!complete.should_use_cached(next_day, t3));
+    }
+
+    #[tokio::test]
+    async fn probe_prev5_limits_concurrency_and_stops_once_five_days_found() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let trade_date = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let candidates = previous_weekdays(trade_date, 16);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let res = probe_prev5_with(
+            &candidates,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            PREV5_LIMIT_PROBE_CONCURRENCY,
+            {
+                let active = active.clone();
+                let peak = peak.clone();
+                let calls = calls.clone();
+                move |day| {
+                    let active = active.clone();
+                    let peak = peak.clone();
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(StdDuration::from_millis(10)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        LimitPoolProbeOutcome::TradingDay(DailyLimitStats {
+                            trade_date: day,
+                            limit_up_count: 60,
+                            max_board: 4,
+                        })
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(res.prev5_limits.len(), 5);
+        assert!(!res.prev5_has_newer_gap);
+        assert!(res.yesterday_confirmed);
+        assert_eq!(calls.load(Ordering::SeqCst), 5, "常规周仅探 5 次即停止");
+        assert!(
+            peak.load(Ordering::SeqCst) <= PREV5_LIMIT_PROBE_CONCURRENCY,
+            "并发峰值 {} 不应超过 {}",
+            peak.load(Ordering::SeqCst),
+            PREV5_LIMIT_PROBE_CONCURRENCY
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_prev5_skips_holidays_and_backfills_newer_errored_day() {
+        let trade_date = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let candidates = previous_weekdays(trade_date, 16);
+        let d1 = candidates[0]; // 2026-12-18 (昨日)
+        let d2 = candidates[1]; // 2026-12-17 (休市日)
+
+        // 第一轮：d1 限流报错，d2 休市，d3..d7 正常返回 5 天
+        let first = probe_prev5_with(
+            &candidates,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            PREV5_LIMIT_PROBE_CONCURRENCY,
+            move |day| async move {
+                if day == d1 {
+                    LimitPoolProbeOutcome::Failed("HTTP 429".to_string())
+                } else if day == d2 {
+                    LimitPoolProbeOutcome::NonTradingDay
+                } else {
+                    LimitPoolProbeOutcome::TradingDay(DailyLimitStats {
+                        trade_date: day,
+                        limit_up_count: 50,
+                        max_board: 3,
+                    })
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(first.prev5_limits.len(), 5);
+        assert!(first.confirmed_holidays.contains(&d2));
+        assert!(
+            first.prev5_has_newer_gap,
+            "昨日 d1 报错时即使后面凑齐 5 天也不应锁死"
+        );
+        assert!(
+            !first.yesterday_confirmed,
+            "d1 状态未明时不应误把 d3 当作昨日涨停池"
+        );
+
+        // 第二轮补拉：仅需补查 d1 这 1 天，不应重查已命中的交易日与已确认的休市日 d2
+        let existing_found: BTreeMap<NaiveDate, DailyLimitStats> = first
+            .prev5_limits
+            .into_iter()
+            .map(|s| (s.trade_date, s))
+            .collect();
+        let probed_dates = Arc::new(Mutex::new(Vec::new()));
+        let second = probe_prev5_with(
+            &candidates,
+            &existing_found,
+            &first.confirmed_holidays,
+            PREV5_LIMIT_PROBE_CONCURRENCY,
+            {
+                let probed_dates = probed_dates.clone();
+                move |day| {
+                    let probed_dates = probed_dates.clone();
+                    async move {
+                        probed_dates.lock().unwrap().push(day);
+                        LimitPoolProbeOutcome::TradingDay(DailyLimitStats {
+                            trade_date: day,
+                            limit_up_count: 88,
+                            max_board: 5,
+                        })
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(*probed_dates.lock().unwrap(), vec![d1]);
+        assert_eq!(second.prev5_limits.len(), 5);
+        assert_eq!(second.prev5_limits.last().unwrap().trade_date, d1);
+        assert!(!second.prev5_has_newer_gap);
+        assert!(second.yesterday_confirmed);
+    }
+
+    #[tokio::test]
+    async fn probe_prev5_aborts_early_when_full_wave_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let trade_date = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let candidates = previous_weekdays(trade_date, 16);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let res = probe_prev5_with(
+            &candidates,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            PREV5_LIMIT_PROBE_CONCURRENCY,
+            {
+                let calls = calls.clone();
+                move |_day| {
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        LimitPoolProbeOutcome::Failed("timed out".to_string())
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert!(res.prev5_limits.is_empty());
+        assert!(res.prev5_has_newer_gap);
+        assert!(!res.yesterday_confirmed);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            PREV5_LIMIT_PROBE_CONCURRENCY,
+            "首波全部失败时立即熔断，不继续打满 16 个日期"
         );
     }
 
