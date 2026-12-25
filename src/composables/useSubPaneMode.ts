@@ -1,54 +1,31 @@
-import { ref, watch } from 'vue';
+// src/composables/useSubPaneMode.ts
+// K 线多选副图模式包装（委托给 useChartPrefsStore，支持 VOL / MACD / KDJ / RSI 四选多）。
+
+import { computed } from 'vue';
 import type { SubIndicatorType } from '@/types';
-import { loadDualSubPaneEnabled, saveDualSubPaneEnabled } from '@/utils/paneSize';
+import { useChartPrefsStore } from '@/stores/chartPrefs';
 
-type OscillatorIndicator = Exclude<SubIndicatorType, 'VOL'>;
-
-/**
- * K 线副图模式（双副图 / 单副图 + 当前指标）的纯前端偏好。
- *
- * 默认双副图：VOLUME 常驻，第二个副图默认 MACD；单副图时可任选成交量 / MACD /
- * KDJ / RSI。用户在双副图下点「成交量」等同单副图只看 VOL，点任何振荡指标则回到
- * 该指标所在的模式；偏好存 localStorage，不写入数据库设置表。
- */
 export function useSubPaneMode() {
-  const persistedDual = loadDualSubPaneEnabled();
-  const dualSubPane = ref(persistedDual);
-  const activeSubIndicator = ref<SubIndicatorType>(persistedDual ? 'MACD' : 'VOL');
-  const lastOscillator = ref<OscillatorIndicator>('MACD');
+  const prefs = useChartPrefsStore();
 
-  if (persistedDual) lastOscillator.value = 'MACD';
+  const activeSubIndicators = computed(() => prefs.subIndicators);
 
-  watch(activeSubIndicator, (name) => {
-    if (name !== 'VOL') lastOscillator.value = name;
-  });
-
-  function setActiveSubIndicator(name: SubIndicatorType) {
-    if (name === 'VOL') {
-      activeSubIndicator.value = 'VOL';
-      if (dualSubPane.value) {
-        dualSubPane.value = false;
-        saveDualSubPaneEnabled(false);
-      }
-      return;
-    }
-    activeSubIndicator.value = name;
+  function toggleSubIndicator(indicator: SubIndicatorType) {
+    prefs.toggleSubIndicator(indicator);
   }
 
-  function setDualSubPane(enabled: boolean) {
-    if (enabled === dualSubPane.value) return;
-    dualSubPane.value = enabled;
-    saveDualSubPaneEnabled(enabled);
-    // 从只有 VOL 的单副图切到双副图：第二格回到上次看过的振荡指标，避免 VOL+VOL。
-    if (enabled && activeSubIndicator.value === 'VOL') {
-      activeSubIndicator.value = lastOscillator.value;
-    }
+  function setSubIndicators(indicators: readonly SubIndicatorType[]) {
+    prefs.setSubIndicators(indicators);
+  }
+
+  function hasSubIndicator(indicator: SubIndicatorType): boolean {
+    return prefs.subIndicators.includes(indicator);
   }
 
   return {
-    dualSubPane,
-    activeSubIndicator,
-    setActiveSubIndicator,
-    setDualSubPane,
+    activeSubIndicators,
+    toggleSubIndicator,
+    setSubIndicators,
+    hasSubIndicator,
   };
 }

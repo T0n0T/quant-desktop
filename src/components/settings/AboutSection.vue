@@ -41,6 +41,9 @@ const CHANGELOG_URL = `${GITHUB_URL}/blob/master/CHANGELOG.md`;
 const STORE_WEB_URL = 'https://apps.microsoft.com/detail/9P46MZZDTTZ0';
 const STORE_PDP_URL = 'ms-windows-store://pdp/?ProductId=9P46MZZDTTZ0';
 const STORE_REVIEW_URL = 'ms-windows-store://review/?ProductId=9P46MZZDTTZ0';
+const TRADINGVIEW_URL = 'https://www.tradingview.com/';
+const LWC_REPO_URL = 'https://github.com/tradingview/lightweight-charts';
+const OAKSCRIPT_URL = 'https://github.com/deepentropy/oakscriptJS';
 
 async function openStorePage() {
   try {
@@ -147,6 +150,34 @@ const recentEntries = computed(() => parseChangelog(changelogRaw).slice(0, RECEN
         <a class="foot-link" :href="CHANGELOG_URL" @click.prevent="openExternal(CHANGELOG_URL)">GitHub</a>
         ，历史版本皆可查。
       </p>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>开源组件与致谢</h3></div>
+      <div class="card-body">
+        <SettingsRow
+          title="TradingView Lightweight Charts™"
+          description="Copyright (c) TradingView, Inc. · Apache-2.0 License · 本应用 K 线与分时图表由 TradingView Lightweight Charts 驱动"
+        >
+          <button class="link-btn" type="button" @click="openExternal(TRADINGVIEW_URL)">
+            访问 TradingView
+          </button>
+        </SettingsRow>
+
+        <SettingsRow
+          title="OakScriptJS & Indicator Renderer"
+          description="MIT License · 用于主图无代码 JSON 指标公式解析、校验与渲染"
+        >
+          <div class="credit-links">
+            <button class="link-btn" type="button" @click="openExternal(LWC_REPO_URL)">
+              Lightweight Charts
+            </button>
+            <button class="link-btn" type="button" @click="openExternal(OAKSCRIPT_URL)">
+              OakScriptJS
+            </button>
+          </div>
+        </SettingsRow>
+      </div>
     </div>
 
     <div class="card">
@@ -337,6 +368,11 @@ const recentEntries = computed(() => parseChangelog(changelogRaw).slice(0, RECEN
 .support-actions {
   display: flex;
   gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.credit-links {
+  display: flex;
+  gap: var(--space-2);
   flex-wrap: wrap;
 }
 .support-btn {

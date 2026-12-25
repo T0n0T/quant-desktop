@@ -64,7 +64,7 @@ const StockDetail = defineAsyncComponent({
 });
 
 /**
- * 指数详情同样懒加载（与 StockDetail 两个入口同时 async，klinecharts 才只留在
+ * 指数详情同样懒加载（与 StockDetail 两个入口同时 async，图表库才只留在
  * 异步 chunk 中）。它接管右侧工作台并隐藏盘口条。
  */
 const loadIndexDetail = () => import('@/components/detail/IndexDetail.vue');

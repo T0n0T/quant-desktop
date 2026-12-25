@@ -4,40 +4,91 @@ import { createApp, ref } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';
 
 /**
- * K 线切股时的旧请求丢弃。
- *
- * 图表实例与 `allData` 跨标的复用；上一只股票的 forward 请求回来时若还往
- * 图表里 prepend，就会让新标的的图上多出一段旧历史（新标的 2010 年上市，
- * 图上却从 2000 年开始）。这里用假图表 + 挂起的 forward 请求复现交错。
+ * K 线并发与翻页护栏（lightweight-charts v5）：
+ * - 切股/切周期后旧 forward 响应必须被 dataEpoch 丢弃，不能污染新标的；
+ * - 同一标的的 forward 正常合入、去重并保持可见逻辑范围；
+ * - 分钟 K 仅通达信 CN 支持按 YYYYMMDDHHmm 前向翻页；
+ * - 加载失败后停止前向翻页，且立刻停掉上一标的的增量刷新定时器。
  */
 const mocks = vi.hoisted(() => {
-  const state = {
-    loader: null as {
-      getBars: (params: any) => Promise<void>;
-    } | null,
+  const createMockSeries = () => ({
+    setData: vi.fn(),
+    update: vi.fn(),
+    applyOptions: vi.fn(),
+    attachPrimitive: vi.fn(),
+    detachPrimitive: vi.fn(),
+    createPriceLine: vi.fn(() => ({})),
+    removePriceLine: vi.fn(),
+    priceScale: vi.fn(() => ({ applyOptions: vi.fn() })),
+  });
+  const createMockPane = (index: number) => ({
+    paneIndex: vi.fn(() => index),
+    setVisible: vi.fn(),
+    setStretchFactor: vi.fn(),
+    setPreserveEmptyPane: vi.fn(),
+  });
+
+  let nextPaneIndex = 1;
+  const panes = [createMockPane(0)];
+  let logicalRange: { from: number; to: number } | null = { from: 0, to: 100 };
+
+  const timeScale = {
+    applyOptions: vi.fn(),
+    getVisibleLogicalRange: vi.fn(() => logicalRange),
+    setVisibleLogicalRange: vi.fn((r: { from: number; to: number }) => {
+      logicalRange = r;
+    }),
+    subscribeVisibleLogicalRangeChange: vi.fn(),
+    unsubscribeVisibleLogicalRangeChange: vi.fn(),
   };
-  const chart = new Proxy(
-    {
-      setDataLoader: vi.fn((loader: typeof state.loader) => {
-        state.loader = loader;
-      }),
-      getIndicators: vi.fn(() => []),
-    },
-    {
-      get(target, prop) {
-        if (!(prop in target)) {
-          (target as Record<string, unknown>)[prop as string] = vi.fn();
-        }
-        return (target as Record<string, unknown>)[prop as string];
-      },
-    },
-  );
-  return { state, chart };
+
+  const chart = {
+    addSeries: vi.fn(() => createMockSeries()),
+    removeSeries: vi.fn(),
+    addPane: vi.fn(() => {
+      const pane = createMockPane(nextPaneIndex++);
+      panes.push(pane);
+      return pane;
+    }),
+    panes: vi.fn(() => panes),
+    applyOptions: vi.fn(),
+    resize: vi.fn(),
+    remove: vi.fn(),
+    subscribeCrosshairMove: vi.fn(),
+    unsubscribeCrosshairMove: vi.fn(),
+    subscribeClick: vi.fn(),
+    unsubscribeClick: vi.fn(),
+    timeScale: vi.fn(() => timeScale),
+  };
+
+  const reset = () => {
+    nextPaneIndex = 1;
+    panes.splice(1);
+    logicalRange = { from: 0, to: 100 };
+  };
+
+  return { chart, timeScale, reset };
 });
 
-vi.mock('klinecharts', () => ({
-  init: vi.fn(() => mocks.chart),
-  dispose: vi.fn(),
+vi.mock('lightweight-charts', () => ({
+  createChart: vi.fn(() => mocks.chart),
+  createSeriesMarkers: vi.fn(() => ({
+    setMarkers: vi.fn(),
+    detach: vi.fn(),
+    markers: vi.fn(() => []),
+  })),
+  CandlestickSeries: 'CandlestickSeries',
+  HistogramSeries: 'HistogramSeries',
+  LineSeries: 'LineSeries',
+  CrosshairMode: { Normal: 0 },
+  LineStyle: { Solid: 0, Dotted: 1, Dashed: 2 },
+}));
+
+vi.mock('lightweight-charts-indicators/render', () => ({
+  IndicatorRenderer: vi.fn().mockImplementation(() => ({
+    render: vi.fn(),
+    clear: vi.fn(),
+  })),
 }));
 
 const { invokeMock } = vi.hoisted(() => ({
@@ -47,10 +98,10 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 import { useChart } from './useChart';
 import { useSettingsStore } from '@/stores/settings';
-import type { MainOverlayType, SubIndicatorType } from '@/types';
+import { parseKLineDateToWallSec } from '@/utils/klineTime';
 
 function bar(date: string, close: number) {
-  return { date, open: close, high: close, low: close, close, volume: 100 };
+  return { date, open: close, high: close, low: close, close, volume: 100, turnover: 1000 };
 }
 
 const A_MAIN = [bar('2020-01-02', 10), bar('2026-01-02', 11)];
@@ -74,8 +125,6 @@ function mountChart() {
         code,
         market,
         name,
-        subIndicator: ref<SubIndicatorType>('VOL'),
-        mainOverlay: ref<MainOverlayType>('MA'),
       });
       return () => null;
     },
@@ -89,10 +138,10 @@ function mountChart() {
   return { api, code };
 }
 
-describe('useChart 切股丢弃旧请求', () => {
+describe('useChart 并发与翻页护栏', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
-    mocks.state.loader = null;
+    mocks.reset();
     vi.clearAllMocks();
   });
 
@@ -101,7 +150,7 @@ describe('useChart 切股丢弃旧请求', () => {
     teardown = null;
   });
 
-  it('切股后旧 forward 返回：不回调图表，也不污染 allData', async () => {
+  it('切股后旧 forward 返回：丢弃结果，不污染新标的 allData', async () => {
     let resolveForward!: (bars: unknown[]) => void;
     const forwardPromise = new Promise<unknown[]>((resolve) => {
       resolveForward = resolve;
@@ -114,20 +163,10 @@ describe('useChart 切股丢弃旧请求', () => {
     });
 
     const { api, code } = mountChart();
-    await api.initChart('daily');
+    api.initChart('daily');
     await api.loadData('daily');
 
-    let forwarded: unknown[] | null = null;
-    const loader = mocks.state.loader!;
-    const pending = loader.getBars({
-      type: 'forward',
-      symbol: { ticker: 'sh600000' },
-      period: { type: 'day', span: 1 },
-      timestamp: null,
-      callback: (data: unknown[]) => {
-        forwarded = data;
-      },
-    });
+    const pending = api.loadMoreHistory();
 
     // 切换到 2010 年才上市的另一只
     code.value = 'sh600001';
@@ -135,12 +174,13 @@ describe('useChart 切股丢弃旧请求', () => {
 
     // 上一只的 forward 这时才回来
     resolveForward(A_HISTORY);
-    await pending;
+    const forwarded = await pending;
 
-    expect(forwarded).toBeNull();
+    expect(forwarded).toEqual([]);
+    expect(api.allData.value.map((d) => d.close)).toEqual([20, 21]);
   });
 
-  it('同一只股票的 forward 正常回调（闸门不误伤）', async () => {
+  it('同一只股票的 forward 正常合入并前移视口', async () => {
     invokeMock.mockImplementation(async (cmd: string, args?: any) => {
       if (cmd !== 'get_kline') return undefined;
       if (args?.count === 200) return A_HISTORY;
@@ -148,28 +188,23 @@ describe('useChart 切股丢弃旧请求', () => {
     });
 
     const { api } = mountChart();
-    await api.initChart('daily');
+    api.initChart('daily');
     await api.loadData('daily');
 
-    let forwarded: unknown[] | null = null;
-    await mocks.state.loader!.getBars({
-      type: 'forward',
-      symbol: { ticker: 'sh600000' },
-      period: { type: 'day', span: 1 },
-      timestamp: null,
-      callback: (data: unknown[]) => {
-        forwarded = data;
-      },
-    });
+    mocks.timeScale.setVisibleLogicalRange({ from: 10, to: 60 });
+    const forwarded = await api.loadMoreHistory();
 
-    expect(forwarded).not.toBeNull();
-    expect(forwarded![0]).toMatchObject({
+    expect(forwarded).toHaveLength(1);
+    expect(forwarded[0]).toMatchObject({
       close: 5,
-      timestamp: new Date('2000-01-04').getTime(),
+      time: parseKLineDateToWallSec('2000-01-04'),
     });
+    expect(api.allData.value).toHaveLength(3);
+    expect(api.allData.value[0].close).toBe(5);
+    expect(mocks.timeScale.setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: 11, to: 61 });
   });
 
-  it('forward 响应与已有数据重叠时只回传新增部分', async () => {
+  it('forward 响应与已有数据重叠时只合入新增部分（去重）', async () => {
     invokeMock.mockImplementation(async (cmd: string, args?: any) => {
       if (cmd !== 'get_kline') return undefined;
       if (args?.count === 200) return [...A_MAIN, ...A_HISTORY];
@@ -177,81 +212,53 @@ describe('useChart 切股丢弃旧请求', () => {
     });
 
     const { api } = mountChart();
-    await api.initChart('daily');
+    api.initChart('daily');
     await api.loadData('daily');
 
-    let forwarded: unknown[] | null = null;
-    await mocks.state.loader!.getBars({
-      type: 'forward',
-      symbol: { ticker: 'sh600000' },
-      period: { type: 'day', span: 1 },
-      timestamp: null,
-      callback: (data: unknown[]) => {
-        forwarded = data;
-      },
-    });
+    const forwarded = await api.loadMoreHistory();
 
-    // A_MAIN 已在图里；forward 只能把 2000 年那根交回图表，否则会 prepend 重复段
     expect(forwarded).toHaveLength(1);
-    expect(forwarded![0]).toMatchObject({
+    expect(forwarded[0]).toMatchObject({
       close: 5,
-      timestamp: new Date('2000-01-04').getTime(),
+      time: parseKLineDateToWallSec('2000-01-04'),
     });
+    expect(api.allData.value).toHaveLength(3);
   });
 
-  it('分钟 K 的 init 不声明还有更早数据（mkline 不支持翻页）', async () => {
+  it('腾讯源分钟 K 的 init 不声明还有更早数据（mkline 不支持翻页）', async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd !== 'get_kline') return undefined;
       return A_MAIN;
     });
 
     const { api } = mountChart();
-    await api.initChart('30min');
+    api.initChart('30min');
     await api.loadData('30min');
 
-    let moreForward: boolean | undefined;
-    await mocks.state.loader!.getBars({
-      type: 'init',
-      symbol: { ticker: 'sh600000' },
-      period: { type: 'minute', span: 30 },
-      timestamp: null,
-      callback: (_data: unknown[], m: { forward?: boolean }) => {
-        moreForward = m.forward;
-      },
-    });
-
-    expect(moreForward).toBe(false);
+    expect(api.hasMoreForward.value).toBe(false);
+    expect(await api.loadMoreHistory()).toEqual([]);
   });
 
-  it('通达信 CN 分钟 K 仍按 end_date 前向翻页', async () => {
+  it('通达信 CN 分钟 K 仍按 YYYYMMDDHHmm 格式的 endDate 前向翻页', async () => {
     useSettingsStore().activeDatasource = 'yahoo_tdx';
     invokeMock.mockImplementation(async (cmd: string, args?: any) => {
       if (cmd !== 'get_kline') return undefined;
-      if (args?.count === 200) return A_HISTORY;
-      return A_MAIN;
+      if (args?.count === 200) return [bar('2026-01-02 09:35', 9.8)];
+      return [bar('2026-01-02 10:05', 10), bar('2026-01-02 10:35', 10.5)];
     });
 
     const { api } = mountChart();
-    await api.initChart('30min');
+    api.initChart('30min');
     await api.loadData('30min');
 
-    let forwarded: unknown[] | null = null;
-    await mocks.state.loader!.getBars({
-      type: 'forward',
-      symbol: { ticker: 'sh600000' },
-      period: { type: 'minute', span: 30 },
-      timestamp: null,
-      callback: (data: unknown[]) => {
-        forwarded = data;
-      },
-    });
+    expect(api.hasMoreForward.value).toBe(true);
+    const forwarded = await api.loadMoreHistory();
+    expect(forwarded).toHaveLength(1);
 
-    expect(forwarded).not.toBeNull();
-    expect(forwarded!).toHaveLength(1);
     const forwardCall = invokeMock.mock.calls.find(
       ([cmd, args]) => cmd === 'get_kline' && (args as { count?: number }).count === 200,
     );
-    expect((forwardCall?.[1] as { endDate?: string }).endDate).toMatch(/^\d{12}$/);
+    expect((forwardCall?.[1] as { endDate?: string }).endDate).toBe('202601021005');
   });
 
   it('加载失败后不再前向翻页', async () => {
@@ -262,24 +269,14 @@ describe('useChart 切股丢弃旧请求', () => {
     });
 
     const { api, code } = mountChart();
-    await api.initChart('daily');
+    api.initChart('daily');
     await api.loadData('daily');
     code.value = 'sh600001';
     await api.loadData('daily');
     vi.mocked(invokeMock).mockClear();
 
-    let forwarded: unknown[] | null = null;
-    await mocks.state.loader!.getBars({
-      type: 'forward',
-      symbol: { ticker: 'sh600001' },
-      period: { type: 'day', span: 1 },
-      timestamp: null,
-      callback: (data: unknown[]) => {
-        forwarded = data;
-      },
-    });
-
-    expect(forwarded).toEqual([]);
+    expect(api.hasMoreForward.value).toBe(false);
+    expect(await api.loadMoreHistory()).toEqual([]);
     expect(
       invokeMock.mock.calls.filter(
         ([, args]) => (args as { count?: number } | undefined)?.count === 200,
@@ -298,7 +295,7 @@ describe('useChart 切股丢弃旧请求', () => {
       });
 
       const { api, code } = mountChart();
-      await api.initChart('daily');
+      api.initChart('daily');
       await api.loadData('daily'); // A 成功，启动 30s 定时器
 
       code.value = 'sh600001';

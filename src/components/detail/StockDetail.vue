@@ -2,10 +2,10 @@
 // 右侧工作台个股终端：Hero KPI（身份/价格/指标/播报或加自选）→ 顶部横向双列五档盘口
 // （或盘面信息）→ 周期/叠加/副图工具栏 → 全宽图表。HeroBar 不再占全宽顶部行。
 import { ref, computed, watch } from 'vue';
-import type { StockTarget, PeriodType, MainOverlayType } from '@/types';
+import type { StockTarget, PeriodType } from '@/types';
 import { useWorkspaceStore } from '@/stores/workspace';
 import { useEscapeKey } from '@/composables/useEscapeKey';
-import { useSubPaneMode } from '@/composables/useSubPaneMode';
+import { useMinuteKUnavailable } from '@/composables/minutePeriod';
 import { cnCategory } from '@/utils/format';
 import { loadDepthCollapsed, saveDepthCollapsed } from '@/utils/depth';
 import { PanelRightClose, PanelRightOpen } from '@lucide/vue';
@@ -14,9 +14,6 @@ import DepthPanel from './DepthPanel.vue';
 import MinuteChart from './MinuteChart.vue';
 import KLineChart from './KLineChart.vue';
 import ChartSwitcher from './ChartSwitcher.vue';
-import SubIndicatorSwitcher from './SubIndicatorSwitcher.vue';
-import SubPaneModeToggle from './SubPaneModeToggle.vue';
-import MainOverlaySwitcher from './MainOverlaySwitcher.vue';
 import HeroBar from '@/components/layout/HeroBar.vue';
 
 interface QuoteDepthMeta {
@@ -52,13 +49,7 @@ const hasDepth = computed(
 );
 
 const activePeriod = ref<PeriodType>('minute');
-const activeMainOverlay = ref<MainOverlayType>('MA');
-const {
-  activeSubIndicator,
-  dualSubPane,
-  setActiveSubIndicator,
-  setDualSubPane,
-} = useSubPaneMode();
+useMinuteKUnavailable(activePeriod);
 
 /** 顶部盘口区可折叠并记住偏好（复用 DEPTH_COLLAPSED_STORAGE_KEY）。 */
 const depthCollapsed = ref(loadDepthCollapsed());
@@ -191,19 +182,6 @@ useEscapeKey(() => emit('close'));
         <div class="ct-left">
           <ChartSwitcher v-model="activePeriod" />
         </div>
-        <div v-if="activePeriod !== 'minute'" class="ct-right">
-          <MainOverlaySwitcher v-model="activeMainOverlay" />
-          <span class="ct-sep" aria-hidden="true"></span>
-          <SubIndicatorSwitcher
-            :model-value="activeSubIndicator"
-            @update:model-value="setActiveSubIndicator"
-          />
-          <span class="ct-sep" aria-hidden="true"></span>
-          <SubPaneModeToggle
-            :model-value="dualSubPane"
-            @update:model-value="setDualSubPane"
-          />
-        </div>
       </div>
 
       <div class="chart-host">
@@ -220,9 +198,6 @@ useEscapeKey(() => emit('close'));
           :market="item.market"
           :name="displayName"
           :period="activePeriod"
-          :sub-indicator="activeSubIndicator"
-          :dual-sub-pane="dualSubPane"
-          :main-overlay="activeMainOverlay"
         />
       </div>
     </div>

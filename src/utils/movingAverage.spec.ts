@@ -1,5 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
-import type { Chart } from 'klinecharts';
+import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_MOVING_AVERAGE_PERIODS,
   MAX_MOVING_AVERAGE_COUNT,
@@ -8,7 +7,6 @@ import {
   nextMovingAveragePeriod,
   parseMovingAveragePeriods,
   normalizeMovingAveragePeriods,
-  syncMovingAverage,
 } from './movingAverage';
 
 describe('moving average settings', () => {
@@ -36,47 +34,5 @@ describe('moving average settings', () => {
     expect(nextMovingAveragePeriod([5, 10, 20, 60])).toBe(120);
     expect(nextMovingAveragePeriod([5, 10, 20, 60, 120, 250, 500, 750, 1000, 1500]))
       .toBe(1501);
-  });
-});
-
-describe('syncMovingAverage', () => {
-  it('creates an MA overlay with the configured periods and line colors', () => {
-    const chart = {
-      getIndicators: vi.fn(() => []),
-      createIndicator: vi.fn(),
-      overrideIndicator: vi.fn(),
-    } as unknown as Chart;
-
-    syncMovingAverage(chart, [5, 12, 26], 'candle_pane', ['#111', '#222', '#333']);
-
-    expect(chart.createIndicator).toHaveBeenCalledWith({
-      name: 'MA',
-      calcParams: [5, 12, 26],
-      paneId: 'candle_pane',
-      styles: {
-        lines: [
-          { style: 'solid', smooth: false, size: 1, color: '#111' },
-          { style: 'solid', smooth: false, size: 1, color: '#222' },
-          { style: 'solid', smooth: false, size: 1, color: '#333' },
-        ],
-      },
-    }, true);
-  });
-
-  it('overrides the existing indicator when periods change', () => {
-    const chart = {
-      getIndicators: vi.fn(() => [{ name: 'MA' }]),
-      createIndicator: vi.fn(),
-      overrideIndicator: vi.fn(),
-    } as unknown as Chart;
-
-    syncMovingAverage(chart, [7, 14], 'candle_pane', ['#111', '#222']);
-
-    expect(chart.overrideIndicator).toHaveBeenCalledWith(expect.objectContaining({
-      name: 'MA',
-      calcParams: [7, 14],
-      paneId: 'candle_pane',
-    }));
-    expect(chart.createIndicator).not.toHaveBeenCalled();
   });
 });

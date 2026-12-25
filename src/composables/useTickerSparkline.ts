@@ -1,6 +1,6 @@
 // src/composables/useTickerSparkline.ts — 行情条行内迷你分时线
 //
-// 行情条是启动即创建、常驻置顶的小窗口，不能把 klinecharts（约 235KB）带进来；
+// 行情条是启动即创建、常驻置顶的小窗口，不能把图表库带进来；
 // 这里给每一行配一块 88×30 的 canvas 自绘折线。区间与坐标换算全在
 // utils/tickerSparkline 里（含单测），本文件只负责取数、缓存与绘制。
 //
@@ -18,8 +18,7 @@
 import { nextTick, onMounted, onUnmounted, ref, unref, watch, type MaybeRef, type Ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import type { KLineData as KCLineData } from 'klinecharts';
-import type { MinuteData } from '@/types';
+import type { ChartBar, MinuteData } from '@/types';
 import { useSettingsStore } from '@/stores/settings';
 import { beijingNow, mapMinuteBars, sessionPrevClose } from '@/utils/minuteBars';
 import type { TickerChartStyle } from '@/utils/prefs';
@@ -57,7 +56,7 @@ const REQUEST_MIN_INTERVAL_MS = 10_000;
 const CACHE_MAX = 32;
 
 interface CacheEntry {
-  bars: KCLineData[];
+  bars: ChartBar[];
   /** 数据自身算出的昨收；拿不到为 0，绘制时再用实时行情的兜底值 */
   dataPrevClose: number;
   fetchedAt: number;
@@ -136,7 +135,7 @@ export function useTickerSparkline(options: TickerSparklineOptions) {
 
   let myKey = '';
   /** 指向 `cache` 里那条记录的同一份数组，不复制 */
-  let bars: KCLineData[] = [];
+  let bars: ChartBar[] = [];
   /** 数据自身算出的昨收；0 表示数据里没有上一交易日 */
   let dataPrevClose = 0;
 

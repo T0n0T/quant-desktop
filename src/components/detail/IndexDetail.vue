@@ -1,17 +1,13 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
-import type { IndexQuote, PeriodType, MainOverlayType } from '@/types';
+import type { IndexQuote, PeriodType } from '@/types';
 import { formatPrice, formatVolume, formatIndexCode } from '@/utils/format';
 import { useMinuteKUnavailable } from '@/composables/minutePeriod';
 import { useEscapeKey } from '@/composables/useEscapeKey';
-import { useSubPaneMode } from '@/composables/useSubPaneMode';
 import { X } from '@lucide/vue';
 import MinuteChart from './MinuteChart.vue';
 import KLineChart from './KLineChart.vue';
 import ChartSwitcher from './ChartSwitcher.vue';
-import SubIndicatorSwitcher from './SubIndicatorSwitcher.vue';
-import SubPaneModeToggle from './SubPaneModeToggle.vue';
-import MainOverlaySwitcher from './MainOverlaySwitcher.vue';
 
 const props = defineProps<{
   index: IndexQuote;
@@ -24,13 +20,6 @@ const emit = defineEmits<{
 const isUp = computed(() => props.index.change_pct >= 0);
 
 const activePeriod = ref<PeriodType>('minute');
-const activeMainOverlay = ref<MainOverlayType>('MA');
-const {
-  activeSubIndicator,
-  dualSubPane,
-  setActiveSubIndicator,
-  setDualSubPane,
-} = useSubPaneMode();
 
 // 新浪数据源不支持 1 分钟：若正在查看 1 分钟时切到新浪，自动回落到 5 分钟。
 useMinuteKUnavailable(activePeriod);
@@ -100,23 +89,10 @@ const statCards = computed(() => [
       </div>
     </div>
 
-    <!-- 全宽图表工具栏：与个股共用同一套周期 / 均线叠加 / 副图双模式 -->
+    <!-- 图表周期切换条（均线/BOLL/主图公式/多选副图集成在 KLineChart 内） -->
     <div class="chart-toolbar">
       <div class="ct-left">
         <ChartSwitcher v-model="activePeriod" />
-      </div>
-      <div v-if="activePeriod !== 'minute'" class="ct-right">
-        <MainOverlaySwitcher v-model="activeMainOverlay" />
-        <span class="ct-sep" aria-hidden="true"></span>
-        <SubIndicatorSwitcher
-          :model-value="activeSubIndicator"
-          @update:model-value="setActiveSubIndicator"
-        />
-        <span class="ct-sep" aria-hidden="true"></span>
-        <SubPaneModeToggle
-          :model-value="dualSubPane"
-          @update:model-value="setDualSubPane"
-        />
       </div>
     </div>
 
@@ -134,9 +110,6 @@ const statCards = computed(() => [
         market="CN"
         :name="index.name"
         :period="activePeriod"
-        :sub-indicator="activeSubIndicator"
-        :dual-sub-pane="dualSubPane"
-        :main-overlay="activeMainOverlay"
       />
     </div>
   </div>

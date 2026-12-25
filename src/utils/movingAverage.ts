@@ -1,4 +1,5 @@
-import type { Chart } from 'klinecharts';
+// src/utils/movingAverage.ts
+// 主图均线周期设置的解析与约束（与设置页及 SQLite `moving_average_periods` 共用，与图表库解耦）。
 
 export const DEFAULT_MOVING_AVERAGE_PERIODS = [5, 10, 20, 60] as const;
 export const MIN_MOVING_AVERAGE_PERIOD = 1;
@@ -47,31 +48,4 @@ export function nextMovingAveragePeriod(periods: readonly number[]): number {
   }
 
   return MAX_MOVING_AVERAGE_PERIOD;
-}
-
-export function syncMovingAverage(
-  chart: Chart,
-  periods: readonly number[],
-  paneId: string,
-  colors: readonly string[],
-): void {
-  const calcParams = normalizeMovingAveragePeriods(periods);
-  const lines = calcParams.map((_, index) => ({
-    style: 'solid' as const,
-    smooth: false,
-    size: 1,
-    color: colors[index % colors.length] ?? '#8b949e',
-  }));
-  const indicator = {
-    name: 'MA',
-    calcParams,
-    paneId,
-    styles: { lines },
-  };
-
-  if (chart.getIndicators({ paneId, name: 'MA' }).length > 0) {
-    chart.overrideIndicator(indicator);
-  } else {
-    chart.createIndicator(indicator, true);
-  }
 }

@@ -235,6 +235,28 @@ export interface KLineData {
   turnover: number;
 }
 
+/** 分时图与行情条迷你分时共用的标准化 bar（与图表库解耦，timestamp 为本地墙钟毫秒）。 */
+export interface ChartBar {
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume?: number;
+  turnover?: number;
+  avgPrice?: number;
+}
+
+/** K 线图内部使用的标准化 bar（time 为市场壁钟伪 UTC 秒数，与 lightweight-charts / oakscriptjs 对齐）。 */
+export interface KLineBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
 export type PeriodType =
   | 'minute'
   | '1min'
@@ -246,10 +268,10 @@ export type PeriodType =
   | 'weekly'
   | 'monthly';
 
-/** K 线副图指标：单副图时可任选；双副图时 VOLUME 常驻 + MACD/KDJ/RSI 之一。 */
+/** K 线副图指标（支持四选多，0–4 个独立窗格任意开关）。 */
 export type SubIndicatorType = 'VOL' | 'MACD' | 'KDJ' | 'RSI';
 
-/** 主图叠加指标 — 均线 / 布林通道，叠加在蜡烛 pane 上（区别于副图指标） */
+/** 主图内置叠加指标 — 均线 / 布林通道 */
 export type MainOverlayType = 'MA' | 'BOLL';
 
 export interface UpdateInfo {

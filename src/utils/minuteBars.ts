@@ -1,7 +1,6 @@
 // src/utils/minuteBars.ts
 
-import type { KLineData as KCLineData } from 'klinecharts';
-import type { MinuteData } from '@/types';
+import type { ChartBar, MinuteData } from '@/types';
 import { inferBarMinutes, type MinuteMarket } from './minuteAxis';
 
 /**
@@ -29,7 +28,7 @@ const TIME_ONLY = /^(\d{1,2}):(\d{2})$/;
 const HHMM = /^(\d{2})(\d{2})$/;
 
 interface Stamped {
-  bar: KCLineData;
+  bar: ChartBar;
   /** 所属交易日 `YYYY-MM-DD`，用于切分交易日 */
   day: string;
 }
@@ -116,7 +115,7 @@ export function sessionKeyOf(timestamp: number): string {
  * （`avgPrice`，见 cumulativeAvgPrices）。
  * @param base 时间戳缺日期时的基准日（默认当前时间），仅为兼容旧后端存在。
  */
-export function mapMinuteBars(data: MinuteData[], base: Date = new Date()): KCLineData[] {
+export function mapMinuteBars(data: MinuteData[], base: Date = new Date()): ChartBar[] {
   const stamped: Stamped[] = [];
   for (const d of data) {
     const s = stamp(d, base);
@@ -128,7 +127,7 @@ export function mapMinuteBars(data: MinuteData[], base: Date = new Date()): KCLi
   const session = lastSessionDay(stamped);
 
   // 同一分钟在两日窗口重叠时可能出现重复，按时间戳去重（保后者）
-  const byTimestamp = new Map<number, KCLineData>();
+  const byTimestamp = new Map<number, ChartBar>();
   for (const s of stamped) {
     if (s.day === session) byTimestamp.set(s.bar.timestamp, s.bar);
   }

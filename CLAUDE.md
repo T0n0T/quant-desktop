@@ -33,7 +33,7 @@ $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "your-password"
 - `stores/market.spec.ts` — 刷新并发：过期响应不落地、in-flight 与切时段交错。
 - `utils/hotkey.spec.ts` — 裸键/只带 Shift 的组合不得当热键，修饰键顺序两端一致。
 - `composables/useTickerWindowHeight.spec.ts` — 行情条并发改高只补偿一次。
-- `composables/useChart.spec.ts` — 切股/切周期后旧 forward 响应被代次丢弃，不会 prepend 到新标的；同一标的的 forward 仍正常回调；forward 只回传新增 bar，分钟 K 不声明还有更早数据，加载失败后不再前向翻页。
+- `composables/useChart.spec.ts` — 切股/切周期后旧 forward 响应被代次丢弃，不会污染新标的；同一标的的 forward 正常合入并前移视口；forward 去重，非通达信分钟 K 不前向翻页，加载失败后停止翻页并停掉旧刷新定时器。
 - `utils/tickerSparkline.spec.ts` — 早盘/全天横轴与两种画法的绘制指令。
 
 不覆盖，别把缺席当疏漏：Vue 组件渲染（无 `@vue/test-utils`）、拖拽 DOM 事件（只测落点算术）、纯视觉（配色、间距、图标）。`cargo test` 覆盖 Rust 侧（响应解析、时段、搜索与导入匹配、分组归属/迁移、日志工具、行情条位置边界）；`vue-tsc` 负责类型；暂无 lint 命令。
@@ -157,12 +157,12 @@ CSP 必须放行 `connect-src 'self' ipc: http://ipc.localhost`（Windows 走 `h
 
 **`utils/webLog.ts`** — 前端日志桥（见 Logging）。
 
-**纯前端工具（`src/utils/`）** — 不依赖 Tauri 的算术与解析尽量放这里并配单测：`splitPane`（左右分栏宽度钳制/拖拽/默认比例与 localStorage）、`paneSize`（单副图/双副图高度 `28%/48–80px` 与双副图 localStorage 偏好）、`watchlistSort`（表头排序及缺失值沉底）、`watchlistText`（粘贴文本切词/代码识别/相邻配对/去重）、`importResults`（同批导入重复结果降级为 `exists`）、`longPressDrag`（420ms/6px 长按阈值、纵横落点与边缘自动滚动增量）、`depth`（五档展示数据）、`dragSort`（通用下标移动）。组件只留 DOM 事件、状态与提交 IPC，不要在组件里另写一份算法。
+**纯前端工具（`src/utils/`）** — 不依赖 Tauri 的算术与解析尽量放这里并配单测：`splitPane`（左右分栏宽度钳制/拖拽/默认比例与 localStorage）、`indicators`（MA/EMA、BOLL、MACD、KDJ、RSI 纯计算）、`subIndicators`（0–4 多选副图与 localStorage 偏好）、`importedIndicators`（`oakscriptjs/script` 无代码 JSON 校验与 320 根合成 K 线试算）、`klineTime`（市场壁钟伪 UTC 秒数换算）、`chartTheme`（LWC v5 色板与 `attributionLogo: false` 配置）、`watchlistSort`（表头排序及缺失值沉底）、`watchlistText`（粘贴文本切词/代码识别/相邻配对/去重）、`importResults`（同批导入重复结果降级为 `exists`）、`longPressDrag`（420ms/6px 长按阈值、纵横落点与边缘自动滚动增量）、`depth`（五档展示数据）、`dragSort`（通用下标移动）。组件只留 DOM 事件、状态与提交 IPC，不要在组件里另写一份算法。
 
 **组件地图** — `AppLayout` 之下两块：设置页（`components/settings/`，覆盖式整页，`KeepAlive` 保留分区状态，`v-if` 卸载看盘界面以停轮询并在返回时重建自选表）；看盘界面 `TopBar` / `IndexBar` / `MarketOverviewPanel` / `WatchlistTable` / `StatusBar`。**全局 `HeroBar` 已移除**；`HeroBar` 只以嵌入模式放在 `StockDetail` 顶部。
 
-- **左右工作区（[WatchlistTable.vue](src/components/watchlist/WatchlistTable.vue)）** — `.watchlist-workspace` 左栏 `.watchlist-pane`（`GroupTabs`、操作区、选择条、`NDataTable`、添加/删除/导入弹框）与右栏 `.workbench-pane`（选中指数异步加载 `IndexDetail`，选中个股异步加载 `StockDetail`，否则空态），中间 `.pane-resizer` 可拖拽/键盘调整、双击恢复默认。两点必须保持：**StockDetail 与 IndexDetail 都异步**（否则 klinecharts 回到首屏）；窄窗口仍保持左右分栏，宽度只改 `--detail-pane-width` 并让表格内部横向滚动兜底。分栏宽度默认约 47.8%，范围 380–760px 且给左表留至少 360px，偏好只写 localStorage（`quant:detail-drawer-width`），不新增默认设置键。
-- **个股详情（[StockDetail.vue](src/components/detail/StockDetail.vue)）** — 纵向为 `<HeroBar />`（嵌入的 KPI 身份/价格/操作 + 8 格指标）→ `.quote-panel`（标签可切五档盘口 / 盘面信息；五档由 `DepthPanel` 双列显示买 1→5、卖 1→5 并回报委比给头部；无五档但已有报价时落 `StockSummary` 5×2 紧凑摘要；整个盘口区可折叠并记住偏好）→ `.terminal-main`（周期/叠加/副图工具栏 + `flex:1` 图表）。不要再加回圆形单字徽标或全局顶部 Hero 行。
+- **左右工作区（[WatchlistTable.vue](src/components/watchlist/WatchlistTable.vue)）** — `.watchlist-workspace` 左栏 `.watchlist-pane`（`GroupTabs`、操作区、选择条、`NDataTable`、添加/删除/导入弹框）与右栏 `.workbench-pane`（选中指数异步加载 `IndexDetail`，选中个股异步加载 `StockDetail`，否则空态），中间 `.pane-resizer` 可拖拽/键盘调整、双击恢复默认。两点必须保持：**StockDetail 与 IndexDetail 都异步**（否则图表库与公式引擎回到首屏）；窄窗口仍保持左右分栏，宽度只改 `--detail-pane-width` 并让表格内部横向滚动兜底。分栏宽度默认约 47.8%，范围 380–760px 且给左表留至少 360px，偏好只写 localStorage（`quant:detail-drawer-width`），不新增默认设置键。
+- **个股详情（[StockDetail.vue](src/components/detail/StockDetail.vue)）** — 纵向为 `<HeroBar />`（嵌入的 KPI 身份/价格/操作 + 8 格指标）→ `.quote-panel`（标签可切五档盘口 / 盘面信息；五档由 `DepthPanel` 双列显示买 1→5、卖 1→5 并回报委比给头部；无五档但已有报价时落 `StockSummary` 5×2 紧凑摘要；整个盘口区可折叠并记住偏好）→ `.terminal-main`（周期条 + `flex:1` 图表，K 线内嵌 `KlineToolbar` 提供 OHLC 读数、均线/BOLL/主图 JSON 公式弹窗与底部多选副图栏）。不要再加回圆形单字徽标或全局顶部 Hero 行。
 - **长按拖拽排序** — 鼠标/触控笔在自选行按住 420ms 进入同组手工排序（6px 抖动取消）；分组标签同样长按横向排序。两种手势只呈现一个跟随指针的 ghost + 独立 fixed 插入线（`row-drag-drop-line` / `tab-drag-drop-line`），不要把落点线改回 `td::after` / 伪元素靠边画：贴边的伪元素会把标签视口撑出 1–2px 的滚动溢出，触发多余滚动箭头与自动滚动。仅在 `sortState===null`（自选顺序）允许行拖动；按字段排序时只弹一次轻提示、不清排序。提交传**当前分组的完整 `watch_ids`** 给 `reorderGroupMembers`，或完整分组 id 顺序给 `reorderGroups`；目标未变不发 IPC，拖完不改变当前选中、详情、勾选或激活分组。Esc / `pointercancel` / blur 取消；Esc 用捕获阶段监听并 `stopImmediatePropagation()`，只放弃拖动，不冒泡到详情页的 Esc 关闭监听。取消或拖完后下一次 click 必须被吞掉，避免误选/误切分组。只做同组内与分组间排序，**不做跨组拖股票**。
 - **右键菜单与批量条** — 个股右键只留置顶/上移/下移/添加到分组/从本组移除/删除自选，核心播报开关由行内星标与批量条按钮负责；多选右键只留批量删除/取消选择。`handleCtxSelect` 仍保留 `grp:` 分支用于「添加到分组」。
 - **批量导入（[ImportWatchlistDialog.vue](src/components/watchlist/ImportWatchlistDialog.vue)）** — 主入口是 textarea 粘贴文本，`watchlistText.parsePastedWatchlist` 只做纯文本切词/代码识别/名称配对/去重（不建股票字典）；识别条数、跳过、合并重复和预览实时显示。CSV/Excel 文件、拖放、模板下载保留为辅助入口，选择文件与编辑文本会互相清源。提交仍是一次 `import_watchlist`，返回经 `collapseDuplicateImportResults` 把同批同 `(market, code)` 的重复成功降级为已存在。
@@ -172,8 +172,8 @@ CSP 必须放行 `connect-src 'self' ipc: http://ipc.localhost`（Windows 走 `h
 - 自选删除确认（[DeleteStockDialog.vue](src/components/watchlist/DeleteStockDialog.vue)）：列出会从哪些分组消失。只剩一个分组时「从本组移除」与「删除自选」等价，菜单里只留后者。两个确认框共用 [ConfirmDialog.vue](src/components/common/ConfirmDialog.vue) 外壳（默认焦点在「取消」）。
 - 分组标签栏（[GroupTabs.vue](src/components/watchlist/GroupTabs.vue)）：滚动条隐藏，但可滚动提示不能省 —— 纵向滚轮转横向、两侧渐隐 + 箭头按钮、当前分组自动滚入视野；「新建分组」固定在滚动区外。只留 `overflow-x: auto` 会把溢出内容变成鼠标用户看不见也滚不到的死角。长按横向拖动时禁用滚轮滑行，指针靠左右边自动滚动；单击、双击重命名、右键左移/右移保持不变。
 - 行情条（`TickerBar`）：跨分组按 `ticker_order` 轮播，每屏 `ticker_items_per_page` 条、按 `ticker_rotate_seconds`（默认 3 秒）翻页，悬停暂停，点击恢复主窗口（受 `ticker_click_wakes` 控制）；只播 `ticker_enabled`；`watchlist-changed` 触发重拉。挂图时每行是「左列上下两行（名称 / 价格+涨跌）| 右侧 88×30 迷你分时」；`ticker_chart_mode` 默认关，关掉时左列退回 `display: contents`，行恢复一行三段的紧凑高度。美股盘前/盘后/夜盘副标是 **6px** 小字，压在涨跌列里，不单独占一行；同时只缩小美股的价格/涨跌字号（其他市场保持原字号），行高最多因此比上游多 6px。迷你分时横轴 09:30–15:00（早盘只铺 09:30–11:30，11:30 后切全天；画的是上一交易日时按全天），`axis` 画法下早盘两个端点刻度、11:30 后三个。**绘制本体是 `utils/tickerSparkline` 的 `paintTickerSparkline`，设置页 `SparklinePreview` 也用它** —— 各画一份会漂成「设置里看着对、实际不是那样」。尺寸/坐标只认 `SPARKLINE_*` 常量；缓存/在途请求/重试下限必须放 composable 的**模块作用域**（翻页会重建整批行）。透明背景由 `body.ticker-transparent` 控制，底板/圆角/阴影**一起**去掉；窗口在 `tauri.conf.json` 开了 `transparent: true`。
-- 详情面板高度必须是**确定值**（按视口 clamp），图表容器 `flex: 1` 填满剩余空间；`chart.css` 里**不要给图区写死高度** —— 1080p @150% 这类矮窗口会把副图顶出容器、被 `.main-content` 的 `overflow: hidden` 裁掉。详情与设置页用 `defineAsyncComponent` 懒加载；**StockDetail 与 IndexDetail 两个入口必须同时异步**，否则 klinecharts 会经静态链回到首屏。
-- Composables：`useTauriEvent`（生命周期包装）、`useTheme`、`useChart`（分时/K 线共用）、`useUpdateCheck`（交易时段抑制）。
+- 详情面板高度必须是**确定值**（按视口 clamp），图表容器 `flex: 1` 填满剩余空间；`chart.css` 里**不要给图区写死高度** —— 1080p @150% 这类矮窗口会把副图顶出容器、被 `.main-content` 的 `overflow: hidden` 裁掉。详情与设置页用 `defineAsyncComponent` 懒加载；**StockDetail 与 IndexDetail 两个入口必须同时异步**，否则 `lightweight-charts` / `oakscriptjs` 会经静态链回到首屏。
+- Composables：`useTauriEvent`（生命周期包装）、`useTheme`、`useChart`（LWC v5 K 线图）、`useMinuteChart`（LWC v5 分时图）、`useKlineImportedIndicators`（主图 JSON 公式层）、`useUpdateCheck`（交易时段抑制）。
 - Styles：`variables.css`（设计令牌；涨跌配色的 `[data-color-scheme="us"]` 必须放在两个主题块之后，浅色变体用复合选择器提高特异性；派生 `-bg`/`-bar` 必须跟着主色换）、`dark.css`（滚动条）、`chart.css`、`settings.css`、`buttons.css`（弹框按钮 `.btn`/`.btn-ghost`/`.btn-danger`，28px，确认框与导入框共用）。
 
 ### Data flow 与事件
@@ -184,13 +184,13 @@ DataSource → Scheduler → QuoteCache（内存 + SQLite）
     → Pinia stores → Vue 组件（主窗口 + 行情条）
 ```
 
-按需请求：深度 3s、分时 5s、日 K 30s、周/月 K 60s。分时/K 线的关键约束（日期来自数据而非本机时钟、以 UTC+8 墙钟过滤未来 bar、网格按会话固定、composable 自己注册卸载）见 [minuteBars.ts](src/utils/minuteBars.ts)、[minuteAxis.ts](src/utils/minuteAxis.ts)、[useMinuteChart.ts](src/composables/useMinuteChart.ts) 的注释与 spec。分时均价必须前端按成交量累计 VWAP（`cumulativeAvgPrices`）—— 后端 `MinuteData.avg_price` 填的是 bar 开盘价，不能直接画；成交量是独立 `VOL` 副图（`calcParams: []` 只留量柱），高度与 K 线共用 28%/48–80px 规则。
+按需请求：深度 3s、分时 5s、日 K 30s、周/月 K 60s。分时/K 线统一使用 `lightweight-charts` v5（`layout.attributionLogo: false`，图底展示 Powered by TradingView，完整声明在设置页「关于」）。分时图关键约束（日期来自数据而非本机时钟、以 UTC+8 墙钟过滤未来 bar、whitespace 固定交易日横轴、左右双 Y 轴同步 `adaptiveRange`、composable 自己注册卸载）见 [minuteBars.ts](src/utils/minuteBars.ts)、[minuteAxis.ts](src/utils/minuteAxis.ts)、[useMinuteChart.ts](src/composables/useMinuteChart.ts) 的注释与 spec。分时均价必须前端按成交量累计 VWAP（`cumulativeAvgPrices`）—— 后端 `MinuteData.avg_price` 填的是 bar 开盘价，不能直接画；成交量位于独立 pane。
 
 自选写操作：`invoke` → Rust → SQLite → 前端重拉；每个影响自选的命令都发 `watchlist-changed`，行情条靠它同步。数据源切换走 `Notify` 立即刷新。
 
 跨窗口设置：`setSetting` 写库并广播 `settings-changed`；主窗口与 ticker 都监听并 `applyRemoteSetting`，**不得回广播**（会来回弹）。原生入口（托盘、行情条右键）改 `ticker_visible` 后由 Rust 的 `persist_ticker_visible` 统一广播，否则设置页开关不会跟着变。`datasource-changed` 单独一条，因为它还有每窗口的副作用。主题不需要专线：两个窗口各自用本窗口的 `matchMedia` 解析 —— ticker 的窗口没被钉过，读到的是系统真值。
 
-K 线：蜡烛按 `compareRule: 'previous_close'`（红涨绿跌灰平），wick 颜色显式对齐，底部是带 MA5/10/20 的 `VOL`。切股/切周期时主请求由 `AbortController` 丢弃，forward/增量由 `dataEpoch` 丢弃 —— 图表实例与 `allData` 跨标的复用，旧响应的 prepend 会让新标的的图上多出一段旧历史。分钟 K 不做前向翻页（mkline 的 `end_date` 不生效，返回的仍是最近一段）；forward 只把去重后的 bar 交给图表，否则 prepend 会叠出重复段。
+K 线：主图含 `CandlestickSeries` + 可视区高低价 primitive（`visibleHighLowPrimitive.ts`）+ 可配置 MA/EMA（与 `moving_average_periods` 双向同步）+ 可选 BOLL + 解耦主图 JSON 指标（`oakscriptjs/script` + `lightweight-charts-indicators/render`，仅引入 `/render` 子入口）；副图支持 `VOL` / `MACD` / `KDJ` / `RSI` 四选多（0–4 个独立 pane，支持中线拖拽调高）。时间戳统一按市场壁钟伪 UTC 秒数传入（[klineTime.ts](src/utils/klineTime.ts)）。切股/切周期时主请求由 `AbortController` 丢弃，forward/增量由 `dataEpoch` 丢弃；分钟 K 仅通达信 CN 支持按 `end_date`（`YYYYMMDDHHmm`）前向翻页，forward 去重并保持逻辑视口不跳动。
 
 ### Logging
 
@@ -258,4 +258,4 @@ K 线：蜡烛按 `compareRule: 'previous_close'`（红涨绿跌灰平），wick
 
 ## 依赖版本钉子
 
-`tauri-plugin-dialog` 钉 `~2.7`、npm 侧 `@tauri-apps/plugin-dialog ~2.7.3` 且 `@tauri-apps/api ~2.11.0`（2.8 起要求 tauri ^2.12；`tauri build` 会核对两侧 major/minor，漂移直接挂）；`tauri-plugin-global-shortcut` 钉 `~2.3`（2.4 同理）。图标统一用 `@lucide/vue`（旧包 `lucide-vue-next` 已弃用）；图表用 klinecharts v10 beta。
+`tauri-plugin-dialog` 钉 `~2.7`、npm 侧 `@tauri-apps/plugin-dialog ~2.7.3` 且 `@tauri-apps/api ~2.11.0`（2.8 起要求 tauri ^2.12；`tauri build` 会核对两侧 major/minor，漂移直接挂）；`tauri-plugin-global-shortcut` 钉 `~2.3`（2.4 同理）。图标统一用 `@lucide/vue`（旧包 `lucide-vue-next` 已弃用）；图表统一用 `lightweight-charts` ^5.4.0，主图无代码 JSON 指标引擎锁定 `oakscriptjs@0.29.0` + `lightweight-charts-indicators@0.30.0`（只从 `/render` 子入口引入 `IndicatorRenderer`）。

@@ -1,7 +1,15 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, computed, onErrorCaptured } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { NConfigProvider, darkTheme, lightTheme, NMessageProvider, type GlobalThemeOverrides } from 'naive-ui';
+import {
+  NConfigProvider,
+  darkTheme,
+  lightTheme,
+  zhCN,
+  dateZhCN,
+  NMessageProvider,
+  type GlobalThemeOverrides,
+} from 'naive-ui';
 import { useSettingsStore } from '@/stores/settings';
 import { useWatchlistStore } from '@/stores/watchlist';
 import { useQuoteStore } from '@/stores/quote';
@@ -173,6 +181,9 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
     Switch: {
       railColorActive: c.switchActive,
     },
+    DatePicker: {
+      itemTextColorActive: c.ctaFg,
+    },
     DataTable: c.table,
   };
 });
@@ -218,7 +229,12 @@ function handleRetry() {
 </script>
 
 <template>
-  <NConfigProvider :theme="settings.theme === 'dark' ? darkTheme : lightTheme" :theme-overrides="themeOverrides">
+  <NConfigProvider
+    :theme="settings.theme === 'dark' ? darkTheme : lightTheme"
+    :theme-overrides="themeOverrides"
+    :locale="zhCN"
+    :date-locale="dateZhCN"
+  >
     <NMessageProvider>
       <!-- 自选分组的删除确认是自建的 NModal 卡片（见 DeleteGroupDialog.vue），
            不再依赖 NDialogProvider；全局只剩消息通道这一层。 -->

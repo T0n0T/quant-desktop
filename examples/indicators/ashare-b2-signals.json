@@ -1,0 +1,130 @@
+{
+  "title": "A股适配 · 阳包阴 / B2 / 分级退出",
+  "shortTitle": "阳包阴+B2+退出",
+  "pane": "price",
+  "inputs": {
+    "volumeAvgLength": { "default": 5, "title": "阳包阴均量周期", "min": 3, "max": 60 },
+    "volumeBaselineRatio": { "default": 0.9, "title": "阳包阴均量系数", "min": 0.3, "max": 2, "step": 0.05 },
+    "b2MinPct": { "default": 3.7, "title": "B2 涨幅下限(%)", "min": 1.5, "max": 10, "step": 0.1 },
+    "kdjLength": { "default": 9, "title": "B2 KDJ 周期", "min": 3, "max": 30 },
+    "kSmoothLength": { "default": 5, "title": "B2 K 平滑（EMA 近似 SMA(3,1)）", "min": 2, "max": 20 },
+    "dSmoothLength": { "default": 5, "title": "B2 D 平滑（EMA 近似 SMA(3,1)）", "min": 2, "max": 20 },
+    "b2PrevJMax": { "default": 39, "title": "B2 前一日 J 上限", "min": 5, "max": 60 },
+    "b2DedupeWindow": { "default": 10, "title": "B2 去重窗口（替代动态 BARSLAST）", "min": 1, "max": 30 },
+    "trendFlipWindow": { "default": 30, "title": "趋势翻转观察窗口", "min": 5, "max": 60 },
+    "trendMaxFlips": { "default": 2, "title": "趋势最多翻转次数", "min": 0, "max": 5 },
+    "trendBreakawayRatio": { "default": 1.03, "title": "短期趋势脱离倍数", "min": 1.0, "max": 1.2, "step": 0.01 },
+
+    "hardStopPct": { "default": 8, "title": "硬止损幅度(%)", "min": 1, "max": 30, "step": 0.5 },
+    "maStopLength": { "default": 25, "title": "MA 趋势止损周期", "min": 5, "max": 120 },
+    "t3CheckAge": { "default": 3, "title": "T+N 涨幅检查日", "min": 1, "max": 20 },
+    "t3MinGainPct": { "default": 3, "title": "T+3 最低涨幅(%)", "min": 0, "max": 20, "step": 0.5 },
+    "volYangAvgLength": { "default": 5, "title": "放量阳线前均量周期", "min": 2, "max": 30 },
+    "volYangMult": { "default": 1.5, "title": "放量阳线倍数", "min": 1.0, "max": 5, "step": 0.1 },
+    "trailingActivatePct": { "default": 10, "title": "最高收盘回撤止盈启用涨幅(%)", "min": 2, "max": 50, "step": 1 },
+    "trailingDrawdownPct": { "default": 10, "title": "止盈固定回撤比例(%)", "min": 2, "max": 30, "step": 0.5 },
+    "trailingAtrLength": { "default": 14, "title": "止盈 ATR 简单平均周期", "min": 5, "max": 30 },
+    "trailingAtrMult": { "default": 2, "title": "止盈 ATR 倍数", "min": 0.5, "max": 5, "step": 0.1 },
+
+    "sellTrendLength": { "default": 20, "title": "TDX 减仓 MA 周期", "min": 5, "max": 60 },
+    "sellMomentumAvgLength": { "default": 3, "title": "TDX 动量均值周期", "min": 2, "max": 10 },
+    "sellMomentumMin": { "default": 1.0, "title": "TDX 前期动量阈值(%)", "min": 0.1, "max": 5, "step": 0.1 },
+    "sellLookback": { "default": 3, "title": "TDX 动量回看", "min": 1, "max": 10 },
+    "sellKdjLength": { "default": 5, "title": "TDX KDJ 周期", "min": 3, "max": 30 },
+    "sellKSmoothLength": { "default": 2, "title": "TDX K 平滑（RMA 等价 SMA(2,1)）", "min": 1, "max": 10 },
+    "sellDSmoothLength": { "default": 3, "title": "TDX D 平滑（RMA 等价 SMA(3,1)）", "min": 1, "max": 15 },
+    "sellDMin": { "default": 65, "title": "TDX KDJ D 下限", "min": 50, "max": 95 }
+  },
+  "values": {
+    "volumeAvg": "sma(volume, volumeAvgLength)",
+    "yangEngulf": "close > previous(open) and previous(close) < previous(open) and volume > volumeAvg * volumeBaselineRatio and volume > previous(volume)",
+
+    "pct": "(close - previous(close)) / max(previous(close), 1e-12) * 100",
+    "kdjRange": "max(highest(high, kdjLength) - lowest(low, kdjLength), 1e-12)",
+    "rsv": "(close - lowest(low, kdjLength)) / kdjRange * 100",
+    "kValue": "ema(rsv, kSmoothLength)",
+    "dValue": "ema(kValue, dSmoothLength)",
+    "jValue": "3 * kValue - 2 * dValue",
+    "jUp": "jValue > previous(jValue)",
+
+    "shortTrend": "ema(ema(close, 10), 10)",
+    "longTrend": "(sma(close, 14) + sma(close, 28) + sma(close, 57) + sma(close, 114)) / 4",
+    "trendUp": "shortTrend > longTrend",
+    "trendFlip": "trendUp != nz(previous(trendUp), trendUp)",
+    "trendStable": "sum(trendFlip, trendFlipWindow) <= trendMaxFlips",
+    "trendFresh": "trendUp and sum(crossover(shortTrend, longTrend), trendFlipWindow) > 0",
+    "trendBreakaway": "shortTrend > longTrend * trendBreakawayRatio",
+    "trendOK": "trendFresh or trendBreakaway or (trendUp and close > longTrend and trendStable)",
+
+    "upShadow": "high - max(close, open)",
+    "body": "close - min(open, previous(close))",
+    "rawB2": "pct >= b2MinPct and volume > previous(volume) and upShadow <= body and close > previous(close) and previous(pct) < b2MinPct and previous(jValue) < b2PrevJMax and jUp and trendOK and close > longTrend",
+    "b2Count": "sum(rawB2, b2DedupeWindow)",
+    "b2": "rawB2 and b2Count == 1",
+
+    "ma25": "sma(close, maStopLength)",
+    "rawMa25Break": "close < ma25 - 1e-9 and previous(close) < previous(ma25) - 1e-9 and ma25 <= previous(ma25) + 1e-9",
+    "pureExitMa25": "rawMa25Break and not nz(previous(rawMa25Break), 0)",
+
+    "prevVolAvg5": "previous(sma(volume, volYangAvgLength), 1)",
+    "isVolYang": "close > open and close > previous(close) and volume >= prevVolAvg5 * volYangMult - 1e-9",
+    "volYangMid": "(open + close) / 2",
+    "volYangIdx": { "latch": "bar_index", "when": "isVolYang", "resetWhen": "is_buy_bar", "default": -1 },
+    "latestVolYangMid": { "latch": "volYangMid", "when": "isVolYang", "resetWhen": "is_buy_bar", "default": 0 },
+    "rawPureVolHalf": "latestVolYangMid > 0 and bar_index > volYangIdx and close < latestVolYangMid - 1e-9",
+    "volHalfBrokenIdx": { "latch": "bar_index", "when": "rawPureVolHalf", "resetWhen": "isVolYang", "default": -1 },
+    "pureExitVolHalf": "rawPureVolHalf and nz(previous(volHalfBrokenIdx, 1), -1) < 0",
+
+    "hardStopLevel": "buy_price * (1 - hardStopPct / 100)",
+    "exitHardStopGap": "has_buy and buy_price > 0 and hold_age >= 1 and open < hardStopLevel - 1e-9",
+    "exitHardStop": "has_buy and buy_price > 0 and hold_age >= 1 and (open < hardStopLevel - 1e-9 or close < hardStopLevel - 1e-9)",
+    "exitMa25": "has_buy and hold_age >= 1 and rawMa25Break",
+    "exitT3": "has_buy and buy_price > 0 and hold_age == t3CheckAge and close < buy_price * (1 + t3MinGainPct / 100) - 1e-9",
+    "exitVolHalf": "has_buy and hold_age >= 1 and latestVolYangMid > 0 and close < latestVolYangMid - 1e-9",
+
+    "atr14Sma": "sma(tr(), trailingAtrLength)",
+    "fixedTrailDist": "peak_close * (trailingDrawdownPct / 100)",
+    "atrTrailDist": "na(atr14Sma) ? fixedTrailDist : atr14Sma * trailingAtrMult",
+    "trailingDist": "entry_trailing_mode == \"atr\" ? atrTrailDist : entry_trailing_mode == \"hybrid\" ? max(fixedTrailDist, atrTrailDist) : fixedTrailDist",
+    "peakArmed": "has_buy and buy_price > 0 and peak_close >= buy_price * (1 + trailingActivatePct / 100) - 1e-9",
+    "trailingStopLevel": "peak_close - trailingDist",
+    "exitPeakTrail": "has_buy and hold_age >= 1 and peakArmed and (peak_close - close) >= trailingDist - 1e-9",
+
+    "sellMa": "sma(close, sellTrendLength)",
+    "sellMomentum": "(sellMa / max(previous(sellMa), 1e-12) - 1) * 100",
+    "sellMomentumAvg": "sma(sellMomentum, sellMomentumAvgLength)",
+    "sellKdjRange": "max(highest(high, sellKdjLength) - lowest(low, sellKdjLength), 1e-12)",
+    "sellRsv": "(close - lowest(low, sellKdjLength)) / sellKdjRange * 100",
+    "sellKValue": "rma(sellRsv, sellKSmoothLength)",
+    "sellDValue": "rma(sellKValue, sellDSmoothLength)",
+    "sellMomentumHot": "sum(sellMomentum > sellMomentumMin, sellLookback) >= 1",
+    "rawTdxReduce": "crossover(sellDValue, sellKValue) and sellDValue > sellDMin and sellMomentum < sellMomentumAvg and sellMomentumHot",
+    "pureClear": "pureExitMa25 or pureExitVolHalf"
+  },
+  "position": {
+    "tPlusOne": true,
+    "clearWhen": "exitHardStop or exitMa25 or exitT3 or exitVolHalf or exitPeakTrail",
+    "clearPrice": "exitHardStopGap ? open : close",
+    "reduceWhen": "rawTdxReduce",
+    "reduceOnce": true
+  },
+  "plots": [
+    { "title": "短期趋势", "value": "shortTrend", "color": "#f5a623", "width": 1, "style": "line" },
+    { "title": "中长趋势", "value": "longTrend", "color": "#47b5d8", "width": 1, "style": "line" },
+    { "title": "MA25", "value": "ma25", "color": "#9b6ede", "width": 1, "style": "line" }
+  ],
+  "priceLines": [
+    { "title": "硬止损 -8%", "value": "hardStopLevel", "when": "pos_holding_after", "color": "#e11d48", "style": "dashed" },
+    { "title": "半线", "value": "latestVolYangMid", "when": "pos_holding_after and latestVolYangMid > 0", "color": "#f59e0b", "style": "dotted" },
+    { "title": "止盈线", "value": "trailingStopLevel", "when": "pos_holding_after and peakArmed", "color": "#10b981", "style": "dashed" }
+  ],
+  "barColors": [
+    { "title": "B2", "when": "b2", "color": "red", "opacity": 0.9 }
+  ],
+  "signals": [
+    { "title": "阳包阴", "when": "yangEngulf", "shape": "arrowup", "position": "below", "color": "orange", "text": "阳包阴", "size": "small" },
+    { "title": "B2", "when": "b2", "shape": "arrowup", "position": "below", "color": "red", "text": "B2", "size": "small" },
+    { "title": "清仓", "when": "pos_clear or (not pos_in and pureClear)", "shape": "arrowdown", "position": "above", "color": "lime", "text": "清仓", "size": "small" },
+    { "title": "减仓", "when": "pos_reduce or (not pos_in and rawTdxReduce and not pureClear)", "shape": "arrowdown", "position": "above", "color": "yellow", "text": "减仓", "size": "small" }
+  ]
+}

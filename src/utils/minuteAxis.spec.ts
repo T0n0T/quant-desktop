@@ -1,23 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   SESSION_MINUTES,
-  SESSION_TICKS,
   adaptiveRange,
+  buildSessionSlots,
+  formatSessionTickMark,
   inferBarMinutes,
-  minuteAxisLayout,
   percentText,
-  sessionFits,
-  sessionTicks,
+  sessionHoursLabel,
   tradingMinutesOfDay,
 } from './minuteAxis';
-
-/**
- * 分时图横轴排版的契约。
- *
- * 背景：横轴固定一个交易日（09:30–15:00），曲线自左端起、未走到的时段留白。klinecharts
- * 默认按数据根数排版（不够铺满时贴右边），所以格子数、柱宽、右侧留白都得自己算 ——
- * 这几个数算错的表现是「曲线挤在右边」或「柱子与刻度对不上」，都是肉眼看不出原因的那类。
- */
+import { formatWallSecTime } from './klineTime';
 
 function bars(times: string[]): { timestamp: number }[] {
   return times.map((t) => {
@@ -44,11 +36,11 @@ function fiveMinuteBars(n: number): { timestamp: number }[] {
 
 describe('tradingMinutesOfDay', () => {
   it('按交易时段计数，午休不计', () => {
-    expect(tradingMinutesOfDay(new Date(2026, 8, 24, 9, 0))).toBe(0); // 开盘前
+    expect(tradingMinutesOfDay(new Date(2026, 8, 24, 9, 0))).toBe(0);
     expect(tradingMinutesOfDay(new Date(2026, 8, 24, 9, 30))).toBe(0);
     expect(tradingMinutesOfDay(new Date(2026, 8, 24, 10, 30))).toBe(60);
     expect(tradingMinutesOfDay(new Date(2026, 8, 24, 11, 30))).toBe(120);
-    expect(tradingMinutesOfDay(new Date(2026, 8, 24, 12, 30))).toBe(120); // 午休
+    expect(tradingMinutesOfDay(new Date(2026, 8, 24, 12, 30))).toBe(120);
     expect(tradingMinutesOfDay(new Date(2026, 8, 24, 13, 0))).toBe(120);
     expect(tradingMinutesOfDay(new Date(2026, 8, 24, 14, 0))).toBe(180);
     expect(tradingMinutesOfDay(new Date(2026, 8, 24, 15, 0))).toBe(SESSION_MINUTES);
@@ -75,7 +67,6 @@ describe('inferBarMinutes', () => {
   });
 
   it('停牌造成的空洞不拉宽整条横轴（取中位数而非均值）', () => {
-    // 10:00 之后停了 60 分钟，均值会被拉到 ~20 分钟
     const halted = bars(['09:58', '09:59', '10:00', '11:00', '11:01', '11:02']);
     expect(inferBarMinutes(halted)).toBe(1);
   });
@@ -87,95 +78,75 @@ describe('inferBarMinutes', () => {
   });
 });
 
-describe('minuteAxisLayout', () => {
-  it('一个交易日恰好铺满图宽，曲线自左端起', () => {
-    const layout = minuteAxisLayout(720, minuteBars(41));
-
-    expect(layout.slots).toBe(240);
-    expect(layout.barSpace).toBe(3); // 720 / 240
-    expect(layout.offsetRightDistance).toBe(720 - 41 * 3); // 右侧留白 = 没走到的时段
+describe('buildSessionSlots', () => {
+  it('A 股 1 分钟网格覆盖 09:30–11:30 与 13:01–15:00（跳过午休，共 241 格）', () => {
+    const slots = buildSessionSlots('2026-09-24', 1, 'CN');
+    expect(slots).toHaveLength(241);
+    expect(formatWallSecTime(slots[0])).toBe('09:30');
+    expect(formatWallSecTime(slots[120])).toBe('11:30');
+    expect(formatWallSecTime(slots[121])).toBe('13:01');
+    expect(formatWallSecTime(slots[slots.length - 1])).toBe('15:00');
   });
 
-  it('柱宽按 bar 的分钟跨度换算：一根 bar 占的宽度等于它那几分钟在全天里的占比', () => {
-    const minute = minuteAxisLayout(720, minuteBars(41)); // 1 分钟一根
-    const five = minuteAxisLayout(720, fiveMinuteBars(9)); // 5 分钟一根
-
-    expect(minute.slots).toBe(240);
-    expect(five.slots).toBe(48);
-    // 同为 720px 图宽：1 分钟一根时一根 3px，5 分钟一根时一根 15px —— 横向时间尺度一致
-    expect(minute.barSpace / 720).toBeCloseTo(1 / SESSION_MINUTES, 6);
-    expect(five.barSpace / 720).toBeCloseTo(5 / SESSION_MINUTES, 6);
+  it('A 股 5 分钟网格（新浪）从 09:35 起共 48 格，跳过午休', () => {
+    const slots = buildSessionSlots('2026-09-24', 5, 'CN');
+    expect(slots).toHaveLength(48);
+    expect(formatWallSecTime(slots[0])).toBe('09:35');
+    expect(formatWallSecTime(slots[23])).toBe('11:30');
+    expect(formatWallSecTime(slots[24])).toBe('13:05');
+    expect(formatWallSecTime(slots[slots.length - 1])).toBe('15:00');
   });
 
-  it('当天走完（曲线已顶到右边缘）时右侧留白为 0，不出现负留白', () => {
-    const full = minuteAxisLayout(720, minuteBars(SESSION_MINUTES + 1));
-    expect(full.offsetRightDistance).toBe(0);
+  it('港股与美股网格使用各自交易时段', () => {
+    const hk = buildSessionSlots('2026-09-24', 1, 'HK');
+    expect(hk).toHaveLength(331);
+    expect(formatWallSecTime(hk[0])).toBe('09:30');
+    expect(formatWallSecTime(hk[150])).toBe('12:00');
+    expect(formatWallSecTime(hk[151])).toBe('13:01');
+    expect(formatWallSecTime(hk[hk.length - 1])).toBe('16:00');
+
+    const us = buildSessionSlots('2026-09-24', 1, 'US');
+    expect(us).toHaveLength(391);
+    expect(formatWallSecTime(us[0])).toBe('09:30');
+    expect(formatWallSecTime(us[us.length - 1])).toBe('16:00');
   });
 
-  it('宽度未知时不产生 NaN 排版', () => {
-    const layout = minuteAxisLayout(0, minuteBars(10));
-    expect(layout.barSpace).toBe(0);
-    expect(layout.offsetRightDistance).toBe(0);
-  });
-});
-
-describe('sessionFits', () => {
-  it('图宽够铺一整天时为真', () => {
-    expect(sessionFits(720, 1)).toBe(true); // 240 格 × 3px
-    expect(sessionFits(240, 1)).toBe(true); // 刚好 1px 一格
-    expect(sessionFits(48, 5)).toBe(true); // 5 分钟线：48 格 × 1px
-  });
-
-  it('柱宽会被 barSpaceLimit.min（1px）卡住时为假 —— 固定刻度得让给 klinecharts', () => {
-    expect(sessionFits(239, 1)).toBe(false);
-    expect(sessionFits(47, 5)).toBe(false);
-  });
-
-  it('宽度或跨度无效时为假', () => {
-    expect(sessionFits(0, 1)).toBe(false);
-    expect(sessionFits(720, 0)).toBe(false);
+  it('并入真实数据中的特殊时间戳（如 13:00）并保持严格升序去重', () => {
+    const t1300 = Math.floor(Date.UTC(2026, 8, 24, 13, 0) / 1000);
+    const t0930 = Math.floor(Date.UTC(2026, 8, 24, 9, 30) / 1000);
+    const slots = buildSessionSlots('2026-09-24', 1, 'CN', [t1300, t0930]);
+    expect(slots).toHaveLength(242);
+    expect(slots.includes(t1300)).toBe(true);
+    for (let i = 1; i < slots.length; i += 1) {
+      expect(slots[i]).toBeGreaterThan(slots[i - 1]);
+    }
   });
 });
 
-describe('sessionTicks', () => {
-  it('固定五个刻度，收盘贴着右缘但内缩半个标签宽', () => {
-    const ticks = sessionTicks(720, 3, 1);
+describe('formatSessionTickMark & sessionHoursLabel', () => {
+  const sec = (h: number, mi: number) => Math.floor(Date.UTC(2026, 8, 24, h, mi) / 1000);
 
-    expect(ticks.map((t) => t.text)).toEqual(SESSION_TICKS.map((t) => t.text));
-    expect(ticks[0].coord).toBeGreaterThanOrEqual(16); // 09:30 内缩，否则半个字被裁掉
-    expect(ticks[ticks.length - 1].coord).toBeLessThanOrEqual(720 - 16); // 15:00 同理
+  it('A 股午休边界（含 13:01）显示 11:30/13:00，其余显示 HH:mm', () => {
+    expect(formatSessionTickMark(sec(9, 30), 'CN')).toBe('09:30');
+    expect(formatSessionTickMark(sec(11, 30), 'CN')).toBe('11:30/13:00');
+    expect(formatSessionTickMark(sec(13, 0), 'CN')).toBe('11:30/13:00');
+    expect(formatSessionTickMark(sec(13, 1), 'CN')).toBe('11:30/13:00');
+    expect(formatSessionTickMark(sec(15, 0), 'CN')).toBe('15:00');
   });
 
-  it('港股和美股使用各自的收盘刻度', () => {
-    expect(sessionTicks(660, 2, 1, 'HK').map((tick) => tick.text)).toEqual([
-      '09:30', '11:00', '12:00/13:00', '14:30', '16:00',
-    ]);
-    expect(sessionTicks(780, 2, 1, 'US').map((tick) => tick.text)).toEqual([
-      '09:30', '11:00', '12:30', '14:00', '16:00',
-    ]);
-  });
-
-  it('刻度位置随时间单调递增，中间刻度落在对应时刻的格子上', () => {
-    const ticks = sessionTicks(720, 3, 1);
-    const coords = ticks.map((t) => t.coord);
-    expect([...coords].sort((a, b) => a - b)).toEqual(coords);
-    expect(coords[1]).toBeCloseTo(3 * (60 + 0.5), 1); // 10:30 在第 60 格中心
-  });
-
-  it('5 分钟线下按格子换算，而不是按分钟数', () => {
-    const ticks = sessionTicks(720, 15, 5);
-    expect(ticks[1].coord).toBeCloseTo(15 * (60 / 5 + 0.5), 1); // 10:30 = 第 12 格
-  });
-
-  it('宽度或柱宽无效时给空列表（调用方据此退回默认刻度）', () => {
-    expect(sessionTicks(0, 3, 1)).toEqual([]);
-    expect(sessionTicks(720, 0, 1)).toEqual([]);
-    expect(sessionTicks(720, 3, 0)).toEqual([]);
+  it('港股午休边界（含 13:01）显示 12:00/13:00，美股无午休', () => {
+    expect(formatSessionTickMark(sec(12, 0), 'HK')).toBe('12:00/13:00');
+    expect(formatSessionTickMark(sec(13, 0), 'HK')).toBe('12:00/13:00');
+    expect(formatSessionTickMark(sec(13, 1), 'HK')).toBe('12:00/13:00');
+    expect(formatSessionTickMark(sec(12, 0), 'US')).toBe('12:00');
+    expect(sessionHoursLabel('CN')).toContain('11:30');
+    expect(sessionHoursLabel('HK')).toContain('12:00');
+    expect(sessionHoursLabel('US')).toContain('16:00');
   });
 });
 
 describe('adaptiveRange', () => {
-  it('上涨日：下沿只留 1% 保底，上沿跟到最高价 —— 曲线不再被挤在上半区', () => {
+  it('上涨日：下沿只留 1% 保底，上沿跟到最高价', () => {
     expect(adaptiveRange([{ close: 100 }, { close: 103 }, { close: 106 }], 100))
       .toEqual({ from: 99, to: 106 });
   });
@@ -185,12 +156,12 @@ describe('adaptiveRange', () => {
       .toEqual({ from: 94, to: 101 });
   });
 
-  it('全天走平时两侧各留 1%，免得被放大到满屏', () => {
+  it('全天走平时两侧各留 1%', () => {
     expect(adaptiveRange([{ close: 100.1 }, { close: 100.05 }], 100))
       .toEqual({ from: 99, to: 101 });
   });
 
-  it('均价线也参与取幅 —— 典型价累计的均价可能超出收盘价范围', () => {
+  it('均价线也参与取幅', () => {
     expect(adaptiveRange([{ close: 100, avgPrice: 106 }], 100))
       .toEqual({ from: 99, to: 106 });
   });
