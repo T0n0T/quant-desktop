@@ -239,9 +239,11 @@ function prefersReducedMotion(): boolean {
 }
 
 // 滚轮滑行：滚轮事件频率高、每次 delta 不等，直接赋值 scrollLeft 会一格一格地跳。
-// 改为时间基准的 ease-out（约 220ms），每次事件从**当前位置**重新起算：
-// 连续滚动会自然接续，反向滚动也能立刻响应，不会被上一个目标拖住。
-const WHEEL_GLIDE_MS = 220;
+// 改为时间基准的 ease-out（约 180ms）：同向连续滚动时在未完成的 wheelTo 上累加，
+// 避免前几格滑行距离被吞掉；反向滚动则从当前 scrollLeft 重新起算，立刻响应。
+const WHEEL_GLIDE_MS = 180;
+const WHEEL_LINE_PX = 40;
+const WHEEL_SPEED = 1.5;
 let wheelRaf = 0;
 let wheelFrom = 0;
 let wheelTo = 0;
@@ -252,15 +254,22 @@ function stopWheelGlide() {
   wheelRaf = 0;
 }
 
+function wheelBaseLeft(el: HTMLElement, delta: number): number {
+  if (wheelRaf && (wheelTo - el.scrollLeft) * delta > 0) return wheelTo;
+  return el.scrollLeft;
+}
+
 function startWheelGlide(el: HTMLElement, delta: number) {
   const max = el.scrollWidth - el.clientWidth;
-  const to = Math.max(0, Math.min(max, el.scrollLeft + delta));
+  const to = Math.max(0, Math.min(max, wheelBaseLeft(el, delta) + delta));
   if (Math.abs(to - el.scrollLeft) < 0.5) return;
   if (prefersReducedMotion()) {
     stopWheelGlide();
     el.scrollLeft = to;
     return;
   }
+  // 已经在往同一个边缘终点滑行时不重置计时器，避免撞边后反复拖延收尾
+  if (wheelRaf && Math.abs(to - wheelTo) < 0.5) return;
 
   stopWheelGlide();
   wheelFrom = el.scrollLeft;
@@ -320,13 +329,14 @@ function handleTabsWheel(e: WheelEvent) {
   if (el.scrollWidth <= el.clientWidth) return;
   const dominant = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
   if (dominant === 0) return;
-  // deltaMode：像素（0）/ 行（1）/ 页（2）。鼠标滚轮常报「行」，
-  // 直接当像素用会几乎滚不动
-  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientWidth : 1;
-  const delta = dominant * unit;
+  // deltaMode：像素（0）/ 行（1）/ 页（2）。鼠标滚轮常报「行」（常见 ±3 行），
+  // 按 40px/行换算并乘以速度系数；按页滚动保持一页不额外放大。
+  const delta = e.deltaMode === 2
+    ? dominant * el.clientWidth
+    : dominant * (e.deltaMode === 1 ? WHEEL_LINE_PX : 1) * WHEEL_SPEED;
   const max = el.scrollWidth - el.clientWidth;
-  const target = Math.max(0, Math.min(max, el.scrollLeft + delta));
-  if (target === el.scrollLeft) return;
+  const target = Math.max(0, Math.min(max, wheelBaseLeft(el, delta) + delta));
+  if (Math.abs(target - el.scrollLeft) < 0.5) return;
   e.preventDefault();
   startWheelGlide(el, delta);
 }
