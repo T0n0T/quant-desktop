@@ -11,6 +11,7 @@ import {
   checkQuantIndicatorJson,
   type BuyPointContext,
   type IndicatorRuntimeSummary,
+  type IndicatorSemanticColors,
   type QuantIndicatorJson,
   type QuantIndicatorRunner,
   type ResolvedPriceLine,
@@ -20,6 +21,7 @@ import {
 export type {
   BuyPointContext,
   IndicatorRuntimeSummary,
+  IndicatorSemanticColors,
   QuantIndicatorJson,
   QuantIndicatorRunner,
   ResolvedPriceLine,
@@ -51,6 +53,7 @@ export interface ParsedImportedIndicator {
   runner: QuantIndicatorRunner;
   overlay: boolean;
   supportsBuyContext: boolean;
+  usesSemanticColors: boolean;
 }
 
 export interface ParseImportedIndicatorOptions {
@@ -79,8 +82,11 @@ function errorMessage(error: unknown): string {
 /**
  * 单点构建统一指标运行器：校验器与图表渲染层共用同一严格解析器。
  */
-export function buildImportedIndicatorRunner(spec: QuantIndicatorJson): QuantIndicatorRunner {
-  return buildQuantIndicatorRunner(spec);
+export function buildImportedIndicatorRunner(
+  spec: QuantIndicatorJson,
+  semanticColors?: IndicatorSemanticColors,
+): QuantIndicatorRunner {
+  return buildQuantIndicatorRunner(spec, semanticColors);
 }
 
 /**
@@ -177,6 +183,7 @@ export function parseImportedIndicatorText(
     runner,
     overlay: runner.overlay,
     supportsBuyContext: runner.supportsBuyContext,
+    usesSemanticColors: runner.usesSemanticColors,
   };
 }
 

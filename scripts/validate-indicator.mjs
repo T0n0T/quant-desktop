@@ -34,6 +34,7 @@ try {
   console.log(`id: ${parsed.id}`);
   console.log(`pane: ${parsed.overlay ? '主图叠加' : '独立副图'}`);
   console.log(`买点联动: ${parsed.supportsBuyContext ? '支持（已双态试算：无买点 + 有买点）' : '无（纯量价）'}`);
+  console.log(`语义色: ${parsed.usesSemanticColors ? '支持（up / down 跟随涨跌配色）' : '无（固定颜色）'}`);
   if (inputs.length) console.log(`inputs: ${inputs.join(', ')}`);
   if (plots.length) console.log(`plots: ${plots.join(', ')}`);
   if (priceLines.length) console.log(`priceLines: ${priceLines.join(', ')}`);

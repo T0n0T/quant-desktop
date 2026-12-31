@@ -11,6 +11,7 @@ import {
   type BuyPointContext,
   type ImportedIndicatorRecord,
   type IndicatorRuntimeSummary,
+  type IndicatorSemanticColors,
 } from '@/utils/importedIndicators';
 
 function importedErrorText(error: unknown): string {
@@ -20,6 +21,7 @@ function importedErrorText(error: unknown): string {
 export function useKlineImportedIndicators(
   getCandles: () => readonly KLineBar[],
   buyContext?: Ref<BuyPointContext | null>,
+  getSemanticColors?: () => IndicatorSemanticColors,
 ) {
   const importedIndicators = useImportedIndicatorsStore();
   importedIndicators.init();
@@ -71,6 +73,7 @@ export function useKlineImportedIndicators(
     importedLayer = new ImportedIndicatorLayer(chart, mainSeries, currentOakBars, {
       paneIndex: 0,
       getBuyContext: () => buyContext?.value ?? null,
+      getSemanticColors,
     });
     applyActiveImportedRecord(activeImportedRecord.value);
   }

@@ -8,6 +8,7 @@
 //   3. 可选顶层 `position` 状态机：{ tPlusOne?, clearWhen, clearPrice?, reduceWhen?, reduceOnce? }
 //      自动输出 pos_in, pos_holding_after, pos_clear, pos_reduce, pos_remaining 与运行摘要
 //   4. 可选顶层 `priceLines` 动态水平参考线：[{ title, value, when?, color?, style? }]
+//   5. 可选语义色令牌 `"up"` / `"down"`：随宿主涨跌配色（红涨绿跌 / 绿涨红跌）与深浅主题动态解析
 
 import type { Bar } from 'oakscriptjs';
 import {
@@ -133,19 +134,32 @@ export interface IndicatorRuntimeSummary {
   priceLines: ResolvedPriceLine[];
 }
 
+export interface IndicatorSemanticColors {
+  up: string;
+  down: string;
+}
+
 export interface QuantIndicatorRunner {
   readonly definition: IndicatorDefinition;
   readonly overlay: boolean;
   readonly supportsBuyContext: boolean;
+  readonly usesSemanticColors: boolean;
   calculate(
     bars: Bar[],
     inputs?: Record<string, unknown>,
     buyContext?: BuyPointContext | null,
+    semanticColors?: IndicatorSemanticColors,
   ): {
     result: IndicatorCalculation;
     summary: IndicatorRuntimeSummary;
   };
 }
+
+/** 未传宿主色板时（如 CLI 校验脚本）的默认语义色：A 股深色主题红涨绿跌。 */
+const DEFAULT_SEMANTIC_COLORS: IndicatorSemanticColors = {
+  up: '#f6465d',
+  down: '#0ecb81',
+};
 
 const COLOR_NAMES = [
   'aqua',
@@ -255,11 +269,53 @@ function isColorString(v: string): boolean {
   return false;
 }
 
-export function resolveIndicatorColor(v: unknown): string | undefined {
+function isSemanticColorToken(v: unknown): v is 'up' | 'down' {
+  if (typeof v !== 'string') return false;
+  const lower = v.trim().toLowerCase();
+  return lower === 'up' || lower === 'down';
+}
+
+export function resolveIndicatorColor(
+  v: unknown,
+  semanticColors: IndicatorSemanticColors = DEFAULT_SEMANTIC_COLORS,
+): string | undefined {
   if (typeof v !== 'string') return undefined;
   const lower = v.trim().toLowerCase();
+  if (lower === 'up') return semanticColors.up;
+  if (lower === 'down') return semanticColors.down;
   if (lower in COLOR_MAP) return COLOR_MAP[lower];
   return isColorString(v) ? v.trim() : undefined;
+}
+
+export function specUsesSemanticColors(spec: QuantIndicatorJson): boolean {
+  for (const v of Object.values(spec.inputs ?? {})) {
+    if (isObject(v) && v.type === 'color' && isSemanticColorToken(v.default)) return true;
+  }
+  for (const p of spec.plots ?? []) {
+    if (isSemanticColorToken(p.color)) return true;
+    if (isSemanticColorToken(p.colorWhen?.color) || isSemanticColorToken(p.colorWhen?.else)) {
+      return true;
+    }
+  }
+  for (const l of spec.levels ?? []) {
+    if (isSemanticColorToken(l.color)) return true;
+  }
+  for (const pl of spec.priceLines ?? []) {
+    if (isSemanticColorToken(pl.color)) return true;
+  }
+  for (const f of spec.fills ?? []) {
+    if (isSemanticColorToken(f.color)) return true;
+  }
+  for (const s of spec.signals ?? []) {
+    if (isSemanticColorToken(s.color)) return true;
+  }
+  for (const r of spec.background ?? []) {
+    if (isSemanticColorToken(r.color)) return true;
+  }
+  for (const r of spec.barColors ?? []) {
+    if (isSemanticColorToken(r.color)) return true;
+  }
+  return false;
 }
 
 function isTruthy(v: number | undefined): boolean {
@@ -374,7 +430,7 @@ export function checkQuantIndicatorJson(spec: unknown): string[] {
     if (v !== undefined && resolveIndicatorColor(v) === undefined) {
       err(
         where,
-        `"${name}" ${JSON.stringify(v)} is not a valid colour (named colour, "#rrggbb" or "rgba(...)").`,
+        `"${name}" ${JSON.stringify(v)} is not a valid colour (named colour, "up", "down", "#rrggbb" or "rgba(...)").`,
       );
     }
   };
@@ -587,7 +643,11 @@ function toNumericArray(v: Series | number, length: number): number[] {
   return v.toArray();
 }
 
-function declareInput(id: string, raw: JsonInput): unknown {
+function declareInput(
+  id: string,
+  raw: JsonInput,
+  semanticColors: IndicatorSemanticColors,
+): unknown {
   const o = isObject(raw) ? raw : { default: raw };
   const title = (typeof o.title === 'string' ? o.title : undefined) ?? id;
   const common = {
@@ -622,7 +682,7 @@ function declareInput(id: string, raw: JsonInput): unknown {
     case 'source':
       return input.source(d as Parameters<typeof input.source>[0], title, common);
     case 'color':
-      return input.color(resolveIndicatorColor(d) ?? '#2962FF', title, common);
+      return input.color(resolveIndicatorColor(d, semanticColors) ?? '#2962FF', title, common);
     default:
       return input.string(String(d), title, {
         ...common,
@@ -650,15 +710,21 @@ function createEmptySummary(supportsBuyContext: boolean): IndicatorRuntimeSummar
 }
 
 /**
- * 构建统一无代码 JSON 指标运行器（支持宿主实时注入买点上下文）。
+ * 构建统一无代码 JSON 指标运行器（支持宿主实时注入买点上下文与语义色板）。
  */
-export function buildQuantIndicatorRunner(spec: QuantIndicatorJson): QuantIndicatorRunner {
+export function buildQuantIndicatorRunner(
+  spec: QuantIndicatorJson,
+  defaultSemanticColors?: IndicatorSemanticColors,
+): QuantIndicatorRunner {
   const errors = checkQuantIndicatorJson(spec);
   if (errors.length > 0) {
     throw new ScriptError(`指标文件格式错误：\n${errors.join('\n')}`);
   }
 
   const supportsBuyContext = specUsesBuyContext(spec);
+  const usesSemanticColors = specUsesSemanticColors(spec);
+  const fallbackSemanticColors = defaultSemanticColors ?? DEFAULT_SEMANTIC_COLORS;
+  let activeSemanticColors: IndicatorSemanticColors = fallbackSemanticColors;
   let activeBuyContext: BuyPointContext | null = null;
   let lastSummary: IndicatorRuntimeSummary = createEmptySummary(supportsBuyContext);
 
@@ -705,7 +771,7 @@ export function buildQuantIndicatorRunner(spec: QuantIndicatorJson): QuantIndica
 
     // 2. 声明 inputs
     for (const [id, rawInput] of Object.entries(spec.inputs ?? {})) {
-      const value = declareInput(id, rawInput);
+      const value = declareInput(id, rawInput, activeSemanticColors);
       if (typeof value === 'string') {
         texts[id] = value;
       } else if (value !== undefined) {
@@ -836,15 +902,16 @@ export function buildQuantIndicatorRunner(spec: QuantIndicatorJson): QuantIndica
     vars.pos_remaining = seriesOf(posRemainingArr);
 
     // 5. plots / levels / fills
+    const colorOf = (v: unknown) => resolveIndicatorColor(v, activeSemanticColors);
     const handles = new Map<string, ReturnType<typeof plot> | ReturnType<typeof hline>>();
     (spec.plots ?? []).forEach((p, k) => {
       const value = calc(p.value, `plots[${k}]`);
-      const fixed = p.color !== undefined ? resolveIndicatorColor(p.color) : undefined;
+      const fixed = p.color !== undefined ? colorOf(p.color) : undefined;
       const perBar = p.colorWhen
         ? color.when(
             asSeriesOf(calc(p.colorWhen.when, `plots[${k}].colorWhen`)),
-            resolveIndicatorColor(p.colorWhen.color) ?? '#2962FF',
-            p.colorWhen.else !== undefined ? resolveIndicatorColor(p.colorWhen.else) : undefined,
+            colorOf(p.colorWhen.color) ?? '#2962FF',
+            p.colorWhen.else !== undefined ? colorOf(p.colorWhen.else) : undefined,
           )
         : undefined;
       handles.set(
@@ -863,7 +930,7 @@ export function buildQuantIndicatorRunner(spec: QuantIndicatorJson): QuantIndica
       handles.set(
         title,
         hline(l.value, title, {
-          ...(l.color ? { color: resolveIndicatorColor(l.color) } : {}),
+          ...(l.color ? { color: colorOf(l.color) } : {}),
           ...(l.style ? { linestyle: l.style } : {}),
         }),
       );
@@ -881,7 +948,7 @@ export function buildQuantIndicatorRunner(spec: QuantIndicatorJson): QuantIndica
         throw new ScriptError(`fills[${k}]: a fill must be between two plots or two levels.`);
       }
       fill(a as Parameters<typeof fill>[0], b as Parameters<typeof fill>[1], {
-        color: faded(resolveIndicatorColor(f.color) ?? '#2962FF', f.opacity ?? 0.15),
+        color: faded(colorOf(f.color) ?? '#2962FF', f.opacity ?? 0.15),
       });
     });
 
@@ -893,7 +960,7 @@ export function buildQuantIndicatorRunner(spec: QuantIndicatorJson): QuantIndica
       plotshape(whenSeries, g.title, {
         style: shape,
         location: position,
-        ...(g.color ? { color: resolveIndicatorColor(g.color) } : {}),
+        ...(g.color ? { color: colorOf(g.color) } : {}),
         ...(g.text ? { text: g.text } : {}),
         ...(g.size ? { size: g.size } : {}),
       });
@@ -918,7 +985,7 @@ export function buildQuantIndicatorRunner(spec: QuantIndicatorJson): QuantIndica
       bgcolor(
         color.when(
           asSeriesOf(calc(r.when, `background[${k}]`)),
-          faded(resolveIndicatorColor(r.color) ?? '#2962FF', r.opacity ?? 0.15),
+          faded(colorOf(r.color) ?? '#2962FF', r.opacity ?? 0.15),
         ),
         { ...(r.title ? { title: r.title } : {}) },
       );
@@ -927,7 +994,7 @@ export function buildQuantIndicatorRunner(spec: QuantIndicatorJson): QuantIndica
       barcolor(
         color.when(
           asSeriesOf(calc(r.when, `barColors[${k}]`)),
-          faded(resolveIndicatorColor(r.color) ?? '#2962FF', r.opacity ?? 1),
+          faded(colorOf(r.color) ?? '#2962FF', r.opacity ?? 1),
         ),
         { ...(r.title ? { title: r.title } : {}) },
       );
@@ -948,7 +1015,7 @@ export function buildQuantIndicatorRunner(spec: QuantIndicatorJson): QuantIndica
         resolvedPriceLines.push({
           title: pl.title,
           price,
-          color: resolveIndicatorColor(pl.color) ?? '#94a3b8',
+          color: colorOf(pl.color) ?? '#94a3b8',
           style: pl.style ?? 'dashed',
         });
       });
@@ -991,14 +1058,17 @@ export function buildQuantIndicatorRunner(spec: QuantIndicatorJson): QuantIndica
     definition,
     overlay,
     supportsBuyContext,
-    calculate(bars, inputs, buyContext = null) {
+    usesSemanticColors,
+    calculate(bars, inputs, buyContext = null, semanticColors) {
       activeBuyContext = buyContext ?? null;
+      activeSemanticColors = semanticColors ?? fallbackSemanticColors;
       lastSummary = createEmptySummary(supportsBuyContext);
       try {
         const result = definition.calculate(bars, inputs ?? definition.defaultInputs);
         return { result, summary: lastSummary };
       } finally {
         activeBuyContext = null;
+        activeSemanticColors = fallbackSemanticColors;
       }
     },
   };

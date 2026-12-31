@@ -8,6 +8,7 @@ import { formatWallSecDate, parseKLineDateToWallSec } from './klineTime';
 import {
   MAX_IMPORTED_INDICATOR_BYTES,
   MAX_IMPORTED_INDICATORS,
+  buildImportedIndicatorRunner,
   importedIndicatorId,
   parseImportedIndicatorText,
   readImportedIndicatorState,
@@ -301,6 +302,101 @@ describe('ashare-b2-signals.json 统一 JSON 双态校验（无买点纯量价 +
     expect(prioRun.byBar.get(36)).toContain('清仓');
     expect(prioRun.byBar.get(36) ?? []).not.toContain('减仓');
     expect(prioRun.summary.reduceEvent).toBeNull();
+  });
+
+  it('语义色令牌 up/down 随涨跌配色动态解析（红涨绿跌 vs 绿涨红跌）', () => {
+    expect(parsed.usesSemanticColors).toBe(true);
+
+    // 构造第 30 根为触发清仓、同时覆盖 barColors / signals 的序列（也测独立最小 spec 覆盖静态 plot/level）
+    const semanticSpec = {
+      title: '语义色测试',
+      pane: 'price' as const,
+      values: {
+        isUpBar: 'close > open',
+        isDownBar: 'close < open',
+      },
+      plots: [{ title: '收盘', value: 'close', color: 'up' }],
+      levels: [{ title: '基线', value: 15, color: 'down' }],
+      barColors: [{ title: '强阳', when: 'isUpBar', color: 'up', opacity: 1 }],
+      signals: [
+        { title: '看涨', when: 'isUpBar', position: 'below' as const, color: 'up', text: '涨' },
+        { title: '看跌', when: 'isDownBar', position: 'above' as const, color: 'down', text: '跌' },
+      ],
+    };
+    const sampleBars = buildBars(5, [
+      { open: 16, high: 17, low: 15.8, close: 16.8, volume: 1000 },
+      { open: 16.8, high: 17, low: 15.5, close: 15.9, volume: 1000 },
+    ]);
+
+    const cnColors = { up: '#f6465d', down: '#0ecb81' };
+    const usColors = { up: '#0ecb81', down: '#f6465d' };
+
+    const cnRunner = buildImportedIndicatorRunner(semanticSpec, cnColors);
+    expect(cnRunner.usesSemanticColors).toBe(true);
+    expect(cnRunner.definition.plotConfig[0].color).toBe('#f6465d');
+    expect(cnRunner.definition.hlineConfig[0].color).toBe('#0ecb81');
+    const cnRes = cnRunner.calculate(sampleBars, {}, null, cnColors).result;
+    expect(cnRes.barColors?.find((b) => b.time === sampleBars[5].time)?.color).toBe('#f6465d');
+    expect(cnRes.markers?.find((m) => m.text === '涨')?.color).toBe('#f6465d');
+    expect(cnRes.markers?.find((m) => m.text === '跌')?.color).toBe('#0ecb81');
+
+    const usRunner = buildImportedIndicatorRunner(semanticSpec, usColors);
+    expect(usRunner.definition.plotConfig[0].color).toBe('#0ecb81');
+    expect(usRunner.definition.hlineConfig[0].color).toBe('#f6465d');
+    const usRes = usRunner.calculate(sampleBars, {}, null, usColors).result;
+    expect(usRes.barColors?.find((b) => b.time === sampleBars[5].time)?.color).toBe('#0ecb81');
+    expect(usRes.markers?.find((m) => m.text === '涨')?.color).toBe('#0ecb81');
+    expect(usRes.markers?.find((m) => m.text === '跌')?.color).toBe('#f6465d');
+
+    // 构造真正触发 ashare-b2-signals.json 的 B2 + 清仓序列，验证 cn / us 双象限颜色完全随涨跌配色切换
+    const ashareBars: Array<BarInput & { time: number }> = [];
+    const pushBar = (open: number, high: number, low: number, close: number, volume: number) => {
+      ashareBars.push({
+        time: START_SEC + ashareBars.length * 86_400,
+        open,
+        high,
+        low,
+        close,
+        volume,
+      });
+    };
+    for (let i = 0; i < 125; i += 1) {
+      const c = 10 + i * 0.08;
+      pushBar(c - 0.05, c + 0.1, c - 0.1, c, 1000);
+    }
+    for (const c of [19.6, 19.2, 18.8, 18.4, 18.1]) {
+      pushBar(c + 0.15, c + 0.25, c - 0.15, c, 900);
+    }
+    pushBar(18.15, 19.2, 18.1, 19.15, 1500); // 130: B2
+    pushBar(20.0, 20.1, 17.4, 17.5, 1000); // 131: T 日买入
+    pushBar(18.3, 19.3, 18.2, 19.2, 1000); // 132: T+1 跳空破硬止损 -> 清仓
+
+    const b2Time = ashareBars[130].time;
+    const clearBuyCtx = {
+      buyDate: formatWallSecDate(ashareBars[131].time),
+      buyPrice: 20.0,
+      trailingMode: 'fixed' as const,
+    };
+
+    const ashareCn = parsed.runner.calculate(
+      ashareBars,
+      parsed.definition.defaultInputs,
+      clearBuyCtx,
+      cnColors,
+    ).result;
+    expect(ashareCn.barColors?.find((b) => b.time === b2Time)?.color).toContain('246, 70, 93');
+    expect(ashareCn.markers?.find((m) => m.time === b2Time && m.text === 'B2')?.color).toBe('#f6465d');
+    expect(ashareCn.markers?.find((m) => m.text === '清仓')?.color).toBe('#0ecb81');
+
+    const ashareUs = parsed.runner.calculate(
+      ashareBars,
+      parsed.definition.defaultInputs,
+      clearBuyCtx,
+      usColors,
+    ).result;
+    expect(ashareUs.barColors?.find((b) => b.time === b2Time)?.color).toContain('14, 203, 129');
+    expect(ashareUs.markers?.find((m) => m.time === b2Time && m.text === 'B2')?.color).toBe('#0ecb81');
+    expect(ashareUs.markers?.find((m) => m.text === '清仓')?.color).toBe('#f6465d');
   });
 });
 

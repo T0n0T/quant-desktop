@@ -161,7 +161,14 @@ export function useChart(options: {
     period: currentPeriod,
     bars: allData,
   });
-  const imported = useKlineImportedIndicators(() => allData.value, buyPoint.activeBuyContext);
+  const imported = useKlineImportedIndicators(
+    () => allData.value,
+    buyPoint.activeBuyContext,
+    () => {
+      const palette = currentPalette();
+      return { up: palette.rise, down: palette.fall };
+    },
+  );
 
   const hasCandles = computed(() => allData.value.length > 0);
   const displayBar = computed(() => hoveredBar.value ?? latestBar.value);
@@ -1112,6 +1119,7 @@ export function useChart(options: {
       beginRangeSuppression();
       syncBollSeries(palette);
       syncSubSeriesData(palette);
+      imported.renderImportedIndicator();
       if (prevRange) chart.timeScale().setVisibleLogicalRange(prevRange);
       releaseRangeSuppressionAndRecheck(epoch);
     }

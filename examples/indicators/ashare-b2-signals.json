@@ -119,12 +119,12 @@
     { "title": "止盈线", "value": "trailingStopLevel", "when": "pos_holding_after and peakArmed", "color": "#10b981", "style": "dashed" }
   ],
   "barColors": [
-    { "title": "B2", "when": "b2", "color": "red", "opacity": 0.9 }
+    { "title": "B2", "when": "b2", "color": "up", "opacity": 0.9 }
   ],
   "signals": [
     { "title": "阳包阴", "when": "yangEngulf", "shape": "arrowup", "position": "below", "color": "orange", "text": "阳包阴", "size": "small" },
-    { "title": "B2", "when": "b2", "shape": "arrowup", "position": "below", "color": "red", "text": "B2", "size": "small" },
-    { "title": "清仓", "when": "pos_clear or (not pos_in and pureClear)", "shape": "arrowdown", "position": "above", "color": "lime", "text": "清仓", "size": "small" },
+    { "title": "B2", "when": "b2", "shape": "arrowup", "position": "below", "color": "up", "text": "B2", "size": "small" },
+    { "title": "清仓", "when": "pos_clear or (not pos_in and pureClear)", "shape": "arrowdown", "position": "above", "color": "down", "text": "清仓", "size": "small" },
     { "title": "减仓", "when": "pos_reduce or (not pos_in and rawTdxReduce and not pureClear)", "shape": "arrowdown", "position": "above", "color": "yellow", "text": "减仓", "size": "small" }
   ]
 }

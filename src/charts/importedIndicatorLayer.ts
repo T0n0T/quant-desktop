@@ -22,9 +22,14 @@ import {
   type BuyPointContext,
   type ImportedIndicatorRecord,
   type IndicatorRuntimeSummary,
+  type IndicatorSemanticColors,
   type QuantIndicatorRunner,
   type ResolvedPriceLine,
 } from '@/utils/importedIndicators';
+
+function semanticKey(colors: IndicatorSemanticColors | undefined): string {
+  return colors ? `${colors.up}|${colors.down}` : '';
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -43,6 +48,8 @@ export interface ImportedIndicatorLayerOptions {
   allowSeparate?: boolean;
   /** 读取当前标的生效的日 K 买点上下文（未设买点或非日 K 时返回 null）。 */
   getBuyContext?: () => BuyPointContext | null;
+  /** 读取宿主当前涨跌语义色（红涨绿跌 / 绿涨红跌 × 深浅主题）。 */
+  getSemanticColors?: () => IndicatorSemanticColors;
 }
 
 export interface ImportedIndicatorRenderOutcome {
@@ -56,12 +63,15 @@ export interface ImportedIndicatorRenderOutcome {
  */
 export class ImportedIndicatorLayer {
   private renderer: IndicatorRenderer | null = null;
+  private activeRecord: ImportedIndicatorRecord | null = null;
   private runner: QuantIndicatorRunner | null = null;
   private entry: RenderableIndicator | null = null;
+  private lastSemanticKey = '';
   private priceLines: IPriceLine[] = [];
   private readonly paneIndex: number;
   private readonly allowSeparate: boolean;
   private readonly getBuyContext: () => BuyPointContext | null;
+  private readonly getSemanticColors: () => IndicatorSemanticColors | undefined;
 
   constructor(
     private readonly chart: IChartApi,
@@ -72,21 +82,32 @@ export class ImportedIndicatorLayer {
     this.paneIndex = options.paneIndex ?? 0;
     this.allowSeparate = options.allowSeparate ?? false;
     this.getBuyContext = options.getBuyContext ?? (() => null);
+    this.getSemanticColors = options.getSemanticColors ?? (() => undefined);
   }
 
   /** 替换当前激活指标（不立即绘制，等待 `render()`）。 */
   setIndicator(record: ImportedIndicatorRecord | null): string | null {
     this.clearRenderer();
+    this.activeRecord = record;
     this.runner = null;
     this.entry = null;
+    this.lastSemanticKey = '';
     if (!record) return null;
 
+    return this.compileRecord(record, this.getSemanticColors());
+  }
+
+  private compileRecord(
+    record: ImportedIndicatorRecord,
+    semanticColors?: IndicatorSemanticColors,
+  ): string | null {
     try {
-      const runner = buildImportedIndicatorRunner(record.spec);
+      const runner = buildImportedIndicatorRunner(record.spec, semanticColors);
       if (!runner.overlay && !this.allowSeparate) {
         return '当前仅支持主图指标：JSON 的 pane 需要设为 "price"，或输出主图价格类序列';
       }
       this.runner = runner;
+      this.lastSemanticKey = semanticKey(semanticColors);
       const def = runner.definition;
       this.entry = {
         overlay: runner.overlay,
@@ -101,7 +122,7 @@ export class ImportedIndicatorLayer {
     }
   }
 
-  /** 按当前已加载 K 线与买点上下文重算并增量绘制（`reuseSeries: true`）。 */
+  /** 按当前已加载 K 线、买点上下文与涨跌配色重算并增量绘制（`reuseSeries: true`）。 */
   render(): ImportedIndicatorRenderOutcome {
     if (!this.runner || !this.entry) {
       this.clearPriceLines();
@@ -114,9 +135,25 @@ export class ImportedIndicatorLayer {
     }
 
     try {
+      const semanticColors = this.getSemanticColors();
+      const nextSemanticKey = semanticKey(semanticColors);
+      // 静态 plot / level 颜色在 defineIndicator 探针阶段固化进 plotConfig/hlineConfig；
+      // 配色方案变化且指标使用了语义色令牌（"up"/"down"）时重建 runner/entry，确保全图元同步换色。
+      if (
+        this.runner.usesSemanticColors &&
+        nextSemanticKey !== this.lastSemanticKey &&
+        this.activeRecord
+      ) {
+        this.clearRenderer();
+        const err = this.compileRecord(this.activeRecord, semanticColors);
+        if (err) {
+          return { error: err, summary: null };
+        }
+      }
+
       const inputs = this.runner.definition.defaultInputs;
       const buyContext = this.getBuyContext();
-      const { result, summary } = this.runner.calculate(bars, inputs, buyContext);
+      const { result, summary } = this.runner.calculate(bars, inputs, buyContext, semanticColors);
       if (!this.renderer) {
         this.renderer = new IndicatorRenderer(this.chart, {
           paneIndex: this.entry.overlay ? 0 : this.paneIndex,
@@ -142,8 +179,10 @@ export class ImportedIndicatorLayer {
 
   dispose(): void {
     this.clearRenderer();
+    this.activeRecord = null;
     this.runner = null;
     this.entry = null;
+    this.lastSemanticKey = '';
   }
 
   private syncPriceLines(lines: readonly ResolvedPriceLine[]): void {

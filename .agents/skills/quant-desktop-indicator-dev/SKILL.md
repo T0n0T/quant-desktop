@@ -124,6 +124,7 @@ description: >-
 
 ### 8. 合法颜色格式
 - 命名色（17 种）：`aqua`, `black`, `blue`, `fuchsia`, `gray`, `green`, `lime`, `maroon`, `navy`, `olive`, `orange`, `purple`, `red`, `silver`, `teal`, `white`, `yellow`
+- 语义色令牌（QuantDesktop 扩展，大小写不敏感）：`"up"` / `"down"` —— 随用户「涨跌配色」（红涨绿跌 / 绿涨红跌）与深浅主题动态解析为 `--color-up` / `--color-down`。注意：使用该令牌后不再属于原生 `oakscriptjs` 命名色集合，拿回 `btc-select` 等原生校验器会报错。
 - Hex / RGBA 字符串：`"#f5a623"`, `"rgba(246, 70, 93, 0.25)"`
 
 ---
@@ -176,7 +177,7 @@ description: >-
 ## 五、A 股场景最佳实践
 
 1. **量价与均线习惯**：日 K 常用均线 `5 / 10 / 20 / 60 / 120 / 250`，均量常用 `5 / 10 / 20`，涨跌幅常用 `(close - previous(close)) / previous(close) * 100`。
-2. **配色语义**：A 股默认红涨绿跌；买点/强势突破优先用 `red` / `orange` / `#f5a623`，卖点/风险提示用 `lime` / `green` / `#0ecb81`，趋势辅助线避开与主图默认均线强冲突的高饱和色。
+2. **配色语义**：**不要**把方向性买点/卖点关键 K 线或箭头写死为 `red` / `lime` / `green`（用户切换「绿涨红跌」后会产生严重歧义）。优先使用 QuantDesktop 语义色令牌 `"up"`（强势/买点/上行）与 `"down"`（弱势/卖点/清仓），或使用中性高亮色（`orange` / `yellow` / `#f5a623` / `aqua`）；若需要 100% 兼容原生 `oakscriptjs` / `btc-select`，改用非红非绿的中性色并向用户说明。趋势辅助线避开与主图默认均线强冲突的高饱和色。
 3. **防遮挡与防除零**：
    - 分母（如 `highest(high, N) - lowest(low, N)`、`previous(close)`）建议做 `max(..., 1e-12)` 保护，避免停牌/一字板造成 `NaN` 传播；
    - 信号文字尽量简短（2–4 字，如 `"B2"`、`"阳包阴"`、`"卖"`），不要在同一根 K 线的同侧叠加多个 `signals`；

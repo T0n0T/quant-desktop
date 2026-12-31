@@ -59,7 +59,11 @@ QuantDesktop 支持导入 **无代码 JSON 指标文件**。文件只描述数�
 宿主注入的日 K 买点上下文（可选，仅在日 K 且当前标的设定买点时生效；未设买点时全为未持仓默认值）：`has_buy`、`is_buy_bar`、`buy_price`、`hold_age`、`peak_close`、`entry_trailing_mode`（文本：`"fixed"` / `"atr"` / `"hybrid"`）。  
 常用内置函数：`sma`、`ema`、`wma`、`rma`、`hma`、`vwma`、`rsi`、`stdev`、`cci`、`mfi`、`linreg`、`sum`、`highest`、`lowest`、`atr`、`tr`、`change`、`roc`、`previous`、`crossover`、`crossunder`、`cross`、`rising`、`falling`、`abs`、`sqrt`、`log`、`exp`、`round`、`floor`、`ceil`、`sign`、`pow`、`max`、`min`、`nz`、`na`、`iff`。
 
-> 说明：未使用 `latch` / `position` / `priceLines` / 买点上下文变量的 JSON 与标准 `oakscriptjs` / `btc-select` 格式 100% 互通；使用了 QuantDesktop 持仓扩展的 JSON 专供 QuantDesktop 运行。
+> 说明：未使用 `latch` / `position` / `priceLines` / `"up"`·`"down"` 语义色 / 买点上下文变量的 JSON 与标准 `oakscriptjs` / `btc-select` 格式 100% 互通；使用了 QuantDesktop 扩展的 JSON 专供 QuantDesktop 运行。
+
+### 语义色令牌（QuantDesktop 扩展）
+
+在 `plots`、`levels`、`priceLines`、`fills`、`signals`、`background`、`barColors` 的 `color`（及 `colorWhen` / `type: "color"` 的 `default`）中，可使用 `"up"` / `"down"` 替代写死的红/绿色值。应用会随「设置 → 涨跌配色」（红涨绿跌 / 绿涨红跌）与深浅主题自动映射为 `--color-up` / `--color-down` 并实时重绘。例如 [ashare-b2-signals.json](../examples/indicators/ashare-b2-signals.json) 已将 `B2` 关键 K 线/箭头设为 `"up"`、`清仓` 设为 `"down"`。
 
 ## 导入、保存与使用
 
